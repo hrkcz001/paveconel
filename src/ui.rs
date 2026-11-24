@@ -186,6 +186,7 @@ fn svc_label(state: SvcState) -> &'static str {
     match state {
         SvcState::Running => "running",
         SvcState::Stopped => "stopped",
+        SvcState::Failed => "FAILED - recovery required",
         SvcState::NotInstalled => "not installed",
         SvcState::Pending => "starting/stopping",
     }
@@ -204,7 +205,7 @@ fn refresh(hwnd: HWND, state: &AppState) {
         set_label(hwnd, ID_DUTY, "");
         set_label(hwnd, ID_MODE, "");
         set_label(hwnd, ID_FN_CUR, "");
-        set_label(hwnd, ID_KILL_SVC, "Start Service");
+        set_label(hwnd, ID_KILL_SVC, if svc == SvcState::Failed { "Recovery required" } else { "Start Service" });
         return;
     }
 
@@ -435,6 +436,10 @@ fn handle_command(hwnd: HWND, cmd: usize) {
             DestroyWindow(hwnd);
         },
         _ if id == ID_KILL_SVC => {
+            if state.svc_state() == SvcState::Failed {
+                set_label(hwnd, ID_CPU, "EC fault: recovery/reboot required; restart blocked");
+                return;
+            }
             if state.running.load(Ordering::SeqCst) {
                 // The service stops itself through the SCM; the tray only asks.
                 let stopped = match state.client.lock().unwrap().as_ref() {

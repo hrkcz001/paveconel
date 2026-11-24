@@ -80,7 +80,7 @@ impl IoBackend for WinRing0 {
     fn read_port(&self, port: u16) -> io::Result<u8> {
         // Driver reads the low byte(s) of this buffer as the port number.
         let mut port_in: u32 = port as u32;
-        let mut value: u8 = 0;
+        let mut value: u32 = 0;
         let mut returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
@@ -88,15 +88,15 @@ impl IoBackend for WinRing0 {
                 IOCTL_READ_PORT,
                 &mut port_in as *mut u32 as *const _,
                 std::mem::size_of::<u32>() as u32,
-                &mut value as *mut u8 as *mut _,
-                1,
+                &mut value as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
                 &mut returned,
                 std::ptr::null_mut(),
             )
         };
         if ok == 0 { return Err(io::Error::last_os_error()); }
-        validate_read_length(returned)?;
-        Ok(value)
+        validate_read_length(returned, std::mem::size_of::<u32>() as u32)?;
+        Ok(value as u8)
     }
 
     fn write_port(&self, port: u16, value: u8) -> io::Result<()> {
@@ -149,9 +149,13 @@ pub fn open(driver: &str) -> io::Result<Box<dyn IoBackend>> {
     }
 }
 
-fn validate_read_length(returned: u32) -> io::Result<()> {
-    if returned != 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short/invalid WinRing0 read response"));
+fn validate_read_length(returned: u32, input_len: u32) -> io::Result<()> {
+    // The driver reports the INPUT length in IoStatus.Information for a port read, so a
+    // one-byte read of a u32 port argument legitimately returns 4. Only a zero length
+    // (driver wrote nothing) or a length beyond our input buffer means the response cannot
+    // be trusted.
+    if returned == 0 || returned > input_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid WinRing0 read response length"));
     }
     Ok(())
 }
@@ -162,7 +166,10 @@ pub struct Ec<'a> {
     io: &'a dyn IoBackend,
     faulted: std::cell::Cell<bool>,
 }
-const POLL_LIMIT: usize = 10_000;
+const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(test)]
+const POLL_LIMIT: usize = 8; // deterministic fake-backend timeout; no wall-clock sleeps
+
 impl<'a> Ec<'a> {
     pub fn new(io: &'a dyn IoBackend) -> Self {
         Self { io, faulted: std::cell::Cell::new(false) }
@@ -177,11 +184,36 @@ impl<'a> Ec<'a> {
         result
     }
     fn wait(&self, mask: u8, set: bool, phase: &str) -> io::Result<()> {
-        for _ in 0..POLL_LIMIT {
-            if (self.io.read_port(EC_CMD)? & mask != 0) == set { return Ok(()); }
-            std::hint::spin_loop();
+        #[cfg(not(test))]
+        {
+            // Avoid millisecond sleeps inside the short multi-byte handshake. This is
+            // only a latency precaution, not coordination with Windows ACPI/firmware.
+            // A timeout still latches the transport; never retry it as recovery.
+            let start = std::time::Instant::now();
+            let mut spins: u32 = 0;
+            self.wait_with_policy(mask, set, phase,
+                || start.elapsed() >= WAIT_TIMEOUT,
+                || {
+                    spins = spins.wrapping_add(1);
+                    if spins % 1024 == 0 { std::thread::yield_now(); }
+                })
         }
-        Err(io::Error::new(io::ErrorKind::TimedOut, phase.to_string()))
+        #[cfg(test)]
+        {
+            let mut polls = 0;
+            self.wait_with_policy(mask, set, phase,
+                || { polls += 1; polls >= POLL_LIMIT }, || {})
+        }
+    }
+    fn wait_with_policy(&self, mask: u8, set: bool, phase: &str,
+        mut expired: impl FnMut() -> bool, mut pause: impl FnMut()) -> io::Result<()> {
+        loop {
+            if (self.io.read_port(EC_CMD)? & mask != 0) == set { return Ok(()); }
+            if expired() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, phase.to_string()));
+            }
+            pause();
+        }
     }
     pub fn read(&self, reg: u8) -> io::Result<u8> {
         self.transaction(|| {

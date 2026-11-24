@@ -74,7 +74,35 @@ fn successful_transactions_use_expected_byte_order() {
     let io=Script::new(write_ops()); Ec::new(&io).write(0x2c,100).unwrap();
 }
 #[test]
-fn driver_read_must_return_exactly_one_byte() {
-    for n in [0,2,u32::MAX] { assert!(validate_read_length(n).is_err()); }
-    assert!(validate_read_length(1).is_ok());
+fn ec_latency_is_not_limited_by_poll_count() {
+    // A fast backend can poll 10,000 times well before the EC has replied.
+    let mut ops = vec![Op::Read(EC_CMD, EC_IBF); 10_001];
+    ops.push(Op::Read(EC_CMD, 0));
+    let io = Script::new(ops);
+    let ec = Ec::new(&io);
+    let elapsed = Cell::new(std::time::Duration::ZERO);
+    assert!(ec.wait_with_policy(EC_IBF, false, "delayed ready",
+        || elapsed.get() >= WAIT_TIMEOUT,
+        || elapsed.set(elapsed.get() + std::time::Duration::from_nanos(1))).is_ok());
+    assert_eq!(io.calls.get(), 10_002);
+}
+#[test]
+fn elapsed_deadline_bounds_wait_and_yields_between_polls() {
+    let io = Script::new(vec![Op::Read(EC_CMD, EC_IBF); 251]);
+    let ec = Ec::new(&io);
+    let elapsed = Cell::new(std::time::Duration::ZERO);
+    let e = ec.wait_with_policy(EC_IBF, false, "deadline",
+        || elapsed.get() >= WAIT_TIMEOUT,
+        || elapsed.set(elapsed.get() + std::time::Duration::from_millis(1))).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(elapsed.get(), std::time::Duration::from_millis(250));
+    assert_eq!(io.calls.get(), 251);
+}
+#[test]
+fn driver_read_length_validation_matches_real_driver() {
+    // WinRing0's ReadIoPort sets IoStatus.Information to the INPUT buffer length (4 for a
+    // u32 port argument), not to the one byte it writes. The strict one-byte check
+    // rejected the deployed driver's successful response before any EC command.
+    for n in [1, 2, 4] { assert!(validate_read_length(n, 4).is_ok()); }
+    for n in [0, 5, u32::MAX] { assert!(validate_read_length(n, 4).is_err()); }
 }

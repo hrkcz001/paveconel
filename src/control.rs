@@ -176,7 +176,7 @@ pub fn step(ec: &Ec, cfg: &Config, t: &Telemetry, unify: bool) -> io::Result<(f6
 /// The control loop. Runs until `shared` is asked to shut down, honouring `shared.mode`:
 /// in [`Mode::Curve`] it drives the fans from the curve, in [`Mode::Auto`] it hands
 /// control back to the EC. Applies the configured exit policy only on healthy transport.
-pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) {
+pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> io::Result<()> {
     let ec = Ec::new(io);
     let guard = ExitGuard::new(&ec, cfg.exit_policy);
     let mut driving = false;
@@ -256,7 +256,10 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) {
 
     // STOP uses the configured exit policy; it must not silently select unsafe EC auto.
 
-    drop(guard); // explicit exit-policy write before returning
+    if let Err(e) = guard.apply() {
+        if !ec.is_faulted() || shared.error().is_empty() { shared.set_error(e.to_string()); }
+    }
+    drop(guard); // apply is one-shot; faulted sessions never perform exit I/O
     if verbose && !ec.is_faulted() {
         let what = match cfg.exit_policy {
             ExitPolicy::Auto => "EC auto fan control restored",
@@ -265,4 +268,10 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) {
         };
         println!("paveconel: {what}.");
     }
+    if ec.is_faulted() {
+        let detail = shared.error();
+        shared.set_error(format!("EC transport fault; no further I/O; recovery required: {detail}"));
+        return Err(io::Error::other(shared.error()));
+    }
+    Ok(())
 }

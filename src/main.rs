@@ -157,22 +157,20 @@ fn install_service() -> ! {
     };
 
     if ok {
-        // Restart if it was running so a changed binPath takes effect, otherwise just start.
-        if exists {
-            let _ = std::process::Command::new("sc")
-                .args(["stop", service::SERVICE_NAME])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            std::thread::sleep(std::time::Duration::from_millis(500));
+        // Do NOT start (or bounce) the service here. After a transport fault a fresh
+        // process would reopen the EC with a possibly wedged handshake, so recovery is an
+        // explicit decision (reboot, then `sc start paveconel`) rather than an install
+        // side effect. The service also clears its own recovery actions at startup.
+        if service::query_state() == service::SvcState::Running {
+            eprintln!(
+                "note: '{}' is still running with the old binary; restart it yourself.",
+                service::SERVICE_NAME
+            );
         }
-        let _ = std::process::Command::new("sc")
-            .args(["start", service::SERVICE_NAME])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
         println!(
-            "registered the WinRing0 driver and the '{}' service; it starts at boot",
+            "registered the WinRing0 driver and the '{}' service; it starts at boot. It is not \
+             started now: start it with `sc start {}` once the machine is ready.",
+            service::SERVICE_NAME,
             service::SERVICE_NAME
         );
     } else {
@@ -416,6 +414,9 @@ fn main() {
                     }
                 },
                 Err(e) => {
+                    if service::query_state() == service::SvcState::Failed {
+                        eprintln!("service FAILED; EC cooling may be latched at its last duty. Recovery required; do not blindly restart.");
+                    }
                     eprintln!("cannot connect to the paveconel service: {e}");
                     exit(1);
                 }
@@ -494,7 +495,7 @@ fn main() {
                     s.request_shutdown();
                 });
             }
-            control::run(io.as_ref(), &cfg, &shared, true);
+            checked(control::run(io.as_ref(), &cfg, &shared, true));
         }
         "restore" => {
             checked(control::ExitGuard::new(&ec, config::ExitPolicy::Auto).apply());

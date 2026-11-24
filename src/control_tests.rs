@@ -43,7 +43,7 @@ fn faulted_transport_has_no_exit_writes() {
     assert_eq!(io.calls.get(),1);
     let io = Broken { calls: Cell::new(0) };
     let shared = Shared::new("25".into(), "25".into(), true);
-    run(&io, &Config::default(), &shared, false);
+    assert!(run(&io, &Config::default(), &shared, false).is_err());
     assert_eq!(io.calls.get(),1, "loop must not retry failed telemetry or write an exit recipe");
     assert!(shared.error().contains("transport fault"));
 }

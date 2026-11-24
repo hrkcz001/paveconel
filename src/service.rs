@@ -20,8 +20,35 @@ use windows_sys::Win32::System::Services::*;
 
 use crate::state::Shared;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_service_state_survives_ui_encoding() {
+        assert_eq!(format!("{:?}", SvcState::from_u8(4)), "Failed");
+        assert_eq!(exit_codes(SERVICE_STOPPED, true), (1066, 1));
+        assert_eq!(exit_codes(SERVICE_STOPPED, false), (0, 0));
+        assert_eq!(exit_codes(SERVICE_RUNNING, true), (0, 0));
+    }
+}
+
 pub const SERVICE_NAME: &str = "paveconel";
 pub const SERVICE_DISPLAY: &str = "paveconel EC fan control";
+
+/// Set when the loop stopped because the EC transport failed. Reported to the SCM as a
+/// service-specific failure (nonzero exit code), so a faulted session never looks like a
+/// clean stop. Recovery actions are disabled before opening the backend.
+static FAULT: AtomicBool = AtomicBool::new(false);
+
+const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+
+fn exit_codes(state: u32, failed: bool) -> (u32, u32) {
+    if state == SERVICE_STOPPED && failed { (ERROR_SERVICE_SPECIFIC_ERROR, 1) } else { (0, 0) }
+}
+
+fn mark_fault() {
+    FAULT.store(true, Ordering::SeqCst);
+}
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -52,7 +79,10 @@ unsafe fn set_status(state: u32, wait_hint: u32) {
     ss.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     ss.dwCurrentState = state;
     ss.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
-    ss.dwWin32ExitCode = 0;
+    // A faulted stop must be visibly a failure, not a clean stop.
+    let (win32, specific) = exit_codes(state, FAULT.load(Ordering::SeqCst));
+    ss.dwWin32ExitCode = win32;
+    ss.dwServiceSpecificExitCode = specific;
     ss.dwCheckPoint = 0;
     ss.dwWaitHint = wait_hint;
     SetServiceStatus(h, &ss);
@@ -95,10 +125,19 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         cfg.unify_fans,
     ));
 
+    // A partial EC transaction must not be retried by SCM recovery. Fail closed if the
+    // existing recovery configuration cannot be cleared, before any hardware access.
+    if let Err(e) = disable_recovery() {
+        eprintln!("paveconel service: cannot disable automatic recovery: {e}");
+        mark_fault();
+        set_status(SERVICE_STOPPED, 0);
+        return;
+    }
     let io = match crate::ec::open(&cfg.ec_driver) {
         Ok(io) => io,
         Err(e) => {
             eprintln!("paveconel service: cannot open EC backend: {e}");
+            mark_fault();
             set_status(SERVICE_STOPPED, 0);
             return;
         }
@@ -127,10 +166,44 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     // Run the control loop on this (service_main) thread: it blocks until shutdown is
     // requested and applies the exit policy on the way out.
-    crate::control::run(io.as_ref(), &cfg, &shared, false);
+    let result = crate::control::run(io.as_ref(), &cfg, &shared, false);
+    if let Err(e) = &result {
+        eprintln!("paveconel service: control loop failed: {e}");
+        mark_fault();
+    }
 
     srv_stop.store(true, Ordering::SeqCst);
     set_status(SERVICE_STOPPED, 0);
+}
+
+/// Clear inherited SCM restart/reboot/run-command actions, including non-crash failures.
+/// This changes only our service configuration and is never called by tests or clients.
+fn disable_recovery() -> std::io::Result<()> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() { return Err(std::io::Error::last_os_error()); }
+        let name = wide(SERVICE_NAME);
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_CHANGE_CONFIG);
+        if svc.is_null() {
+            let e = std::io::Error::last_os_error();
+            CloseServiceHandle(scm);
+            return Err(e);
+        }
+        let mut action = SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 };
+        let actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 0, lpRebootMsg: std::ptr::null_mut(),
+            lpCommand: std::ptr::null_mut(), cActions: 1, lpsaActions: &mut action,
+        };
+        let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 0 };
+        let ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS,
+            &actions as *const _ as *const c_void) != 0
+            && ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                &flag as *const _ as *const c_void) != 0;
+        let result = if ok { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        result
+    }
 }
 
 /// Entry point for `paveconel service`. Must run on the process's main thread.
@@ -167,6 +240,9 @@ pub enum SvcState {
     Running,
     /// Installed but in a transitional state (start/stop pending).
     Pending,
+    /// Stopped as a failure: the control loop or the EC transport errored, so the fans may
+    /// be wherever the loop last left them. Needs explicit recovery, never an auto-restart.
+    Failed,
 }
 
 impl SvcState {
@@ -175,6 +251,7 @@ impl SvcState {
             0 => SvcState::NotInstalled,
             1 => SvcState::Stopped,
             2 => SvcState::Running,
+            4 => SvcState::Failed,
             _ => SvcState::Pending,
         }
     }
@@ -224,6 +301,7 @@ pub fn query_state() -> SvcState {
         }
         match st.dwCurrentState as u32 {
             SERVICE_RUNNING => SvcState::Running,
+            SERVICE_STOPPED if st.dwWin32ExitCode != 0 => SvcState::Failed,
             SERVICE_STOPPED => SvcState::Stopped,
             _ => SvcState::Pending,
         }
