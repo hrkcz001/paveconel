@@ -8,6 +8,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, IsWi
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const HOT: &str = "paveconel.widget.hot";
+const WHEEL_REMAINDER: &str = "paveconel.widget.wheel.remainder";
 const SUBCLASS: usize = 1;
 
 pub(super) unsafe fn text_flags(hwnd: HWND) -> u32 {
@@ -122,12 +123,26 @@ const VK_DOWN_KEY: usize = 0x28;
 fn format_rate(rate: f64) -> String {
     if rate.fract() == 0.0 { format!("{rate:.0}") } else { rate.to_string() }
 }
-// Position 50 is unlimited, represented by 0 in the service protocol.
+// The finite arc is 1..=49; a separate final detent is unlimited, wire value 0.
+// A convex curve with zero initial slope: half = 15, three quarters = 30, full = 50.
+fn arc_rate(x: f64) -> f64 { x * x * (250.0 / 3.0 + x * (-60.0 + x * 80.0 / 3.0)) }
 pub(super) fn dial_position(rate: f64) -> f64 {
-    if rate == 0.0 { 50.0 } else { rate.clamp(1.0, 49.0) }
+    if rate == 0.0 { return 50.0; }
+    if rate >= 50.0 { return 49.0; }
+    let target = rate.clamp(0.01, 50.0);
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..48 {
+        let mid = (low + high) / 2.0;
+        if arc_rate(mid) < target { low = mid; } else { high = mid; }
+    }
+    1.0 + 48.0 * (low + high) / 2.0
 }
 fn position_rate(position: f64) -> f64 {
-    if position >= 50.0 { 0.0 } else { position.clamp(1.0, 49.0) }
+    if position >= 49.5 { 0.0 }
+    else {
+        let x = ((position - 1.0) / 48.0).clamp(0.0, 1.0);
+        (arc_rate(x) * 100.0).round().max(1.0) / 100.0
+    }
 }
 pub(super) fn dial_label(rate: f64) -> String {
     if rate == 0.0 { "Unlim".into() } else { format_rate(rate) }
@@ -155,7 +170,7 @@ fn rate_at_point(x: i32, y: i32, width: i32, height: i32) -> Option<f64> {
     let offset = if angle >= 135.0 { angle - 135.0 }
         else if angle <= 45.0 { angle + 225.0 }
         else { return None; };
-    Some(position_rate((1.0 + offset / 270.0 * 49.0).round().clamp(1.0, 50.0)))
+    Some(position_rate((1.0 + offset / 270.0 * 49.0).clamp(1.0, 50.0)))
 }
 unsafe fn dial_pointer_rate(hwnd: HWND, l: LPARAM) {
     let mut rect: RECT = std::mem::zeroed();
@@ -167,29 +182,198 @@ unsafe fn dial_pointer_rate(hwnd: HWND, l: LPARAM) {
     }
 }
 unsafe fn dial_key(hwnd: HWND, key: usize) -> bool {
-    let current = dial_position(dial_value(hwnd));
+    let current = dial_value(hwnd);
     let next = match key {
-        VK_LEFT_KEY | VK_DOWN_KEY => (current - 1.0).max(1.0),
-        VK_RIGHT_KEY | VK_UP_KEY => (current + 1.0).min(50.0),
-        VK_PRIOR_KEY => (current + 10.0).min(50.0),
-        VK_NEXT_KEY => (current - 10.0).max(1.0),
-        VK_HOME_KEY => 1.0,
-        VK_END_KEY => 50.0,
+        VK_LEFT_KEY | VK_DOWN_KEY => adjusted_rate(current, -0.25),
+        VK_RIGHT_KEY | VK_UP_KEY => adjusted_rate(current, 0.25),
+        VK_PRIOR_KEY => adjusted_rate(current, 5.0),
+        VK_NEXT_KEY => adjusted_rate(current, -5.0),
+        VK_HOME_KEY => 0.01,
+        VK_END_KEY => 0.0,
         _ => return false,
     };
-    set_dial_value(hwnd, position_rate(next));
+    set_dial_value(hwnd, next);
     commit_dial(hwnd);
     true
+}
+
+unsafe fn wheel_remainder(hwnd: HWND) -> i32 {
+    GetPropW(hwnd, wide(WHEEL_REMAINDER).as_ptr()) as isize as i32
+}
+unsafe fn set_wheel_remainder(hwnd: HWND, remainder: i32) {
+    SetPropW(hwnd, wide(WHEEL_REMAINDER).as_ptr(), remainder as isize as _);
+}
+unsafe fn take_wheel_notches(hwnd: HWND, delta: i16) -> i32 {
+    let total = wheel_remainder(hwnd).saturating_add(i32::from(delta));
+    let notches = total / 120;
+    set_wheel_remainder(hwnd, total % 120);
+    notches
+}
+
+fn adjusted_rate(rate: f64, delta: f64) -> f64 {
+    if rate == 0.0 { return if delta < 0.0 { 50.0 } else { 0.0 }; }
+    let next = dial_position(rate) + delta;
+    if next > 49.0 { 0.0 } else { position_rate(next.max(1.0)) }
+}
+
+fn adjusted_wheel_rate(rate: f64, notches: i32) -> f64 {
+    // A batched message must preserve the existing one-detent transition at each notch.
+    let direction = f64::from(notches.signum()) * 0.25;
+    (0..notches.unsigned_abs()).fold(rate, |rate, _| adjusted_rate(rate, direction))
 }
 #[cfg(test)]
 mod ramp_tests {
     use super::*;
+    use std::{cell::Cell, ptr::{null, null_mut}};
+
+    struct WheelFixture { host: HWND, dial: HWND, commits: Box<Cell<usize>> }
+    impl WheelFixture {
+        unsafe fn new() -> Self {
+            unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                if message == WM_COMMAND && w == super::super::panel::ID_RAMP_APPLY as usize {
+                    let commits = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Cell<usize>;
+                    if !commits.is_null() { (*commits).set((*commits).get() + 1); }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, message, w, l)
+            }
+            let class = wide("Paveconel.IsolatedWheelBatchTest");
+            let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(host_proc);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassW(&wc), 0);
+            // Never shown: only this host counts commits; no application callback runs.
+            let host = CreateWindowExW(0, class.as_ptr(), wide("").as_ptr(), WS_POPUP,
+                0, 0, 120, 120, null_mut(), null_mut(), instance, null());
+            assert!(!host.is_null());
+            let commits = Box::new(Cell::new(0));
+            SetWindowLongPtrW(host, GWLP_USERDATA, &*commits as *const Cell<usize> as isize);
+            let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), wide("0").as_ptr(), WS_CHILD,
+                0, 0, 1, 1, host, super::super::panel::ID_RAMP_RATE as usize as _, instance, null());
+            assert!(!edit.is_null());
+            let dial = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("").as_ptr(), WS_CHILD,
+                0, 0, 120, 120, host, super::super::panel::ID_RAMP_DIAL as usize as _, instance, null());
+            assert!(!dial.is_null());
+            install(dial);
+            Self { host, dial, commits }
+        }
+        unsafe fn reset(&self, rate: f64) {
+            set_dial_value(self.dial, rate);
+            set_wheel_remainder(self.dial, 0);
+            self.commits.set(0);
+        }
+        unsafe fn wheel(&self, delta: i16) {
+            SendMessageW(self.dial, WM_MOUSEWHEEL, usize::from(delta as u16) << 16, 0);
+        }
+    }
+    impl Drop for WheelFixture {
+        fn drop(&mut self) { unsafe {
+            DestroyWindow(self.host);
+            UnregisterClassW(wide("Paveconel.IsolatedWheelBatchTest").as_ptr(),
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null()));
+        } }
+    }
+
+    #[test]
+    fn wheel_batches_match_successive_single_notches() { unsafe {
+        let fixture = WheelFixture::new();
+        fixture.reset(0.0);
+        fixture.wheel(-120);
+        assert_eq!(dial_value(fixture.dial), 50.0);
+        fixture.wheel(-120);
+        let successive = dial_value(fixture.dial);
+        assert_eq!(successive, 49.52);
+        assert_eq!(adjusted_wheel_rate(0.0, -2), successive);
+        assert_eq!(fixture.commits.get(), 2);
+        fixture.reset(0.0);
+        fixture.wheel(-240);
+        assert_eq!(dial_value(fixture.dial), successive,
+            "two batched negative notches must leave Unlim at 49.52, just like separate messages");
+        assert_eq!(fixture.commits.get(), 1);
+
+        for (start, delta, expected) in [
+            (0.0, -360, 49.04), (0.0, 240, 0.0),
+            (15.25, -240, 14.71), (15.25, 240, 15.79),
+            (0.01, -240, 0.01), (0.01, 240, 0.04),
+            (49.75, 240, 0.0), (50.0, 240, 0.0),
+            (0.0, i16::MIN, 0.01), (0.01, i16::MAX, 0.0),
+        ] {
+            fixture.reset(start);
+            fixture.wheel(delta);
+            assert_eq!(dial_value(fixture.dial), expected, "start={start}, delta={delta}");
+            assert_eq!(fixture.commits.get(), 1);
+            assert_eq!(wheel_remainder(fixture.dial), i32::from(delta) % 120);
+        }
+        for start in (0..=500).map(|tenth| f64::from(tenth) / 10.0) {
+            for delta in [-360i16, -240, -120, 120, 240, 360] {
+                fixture.reset(start);
+                for _ in 0..(i32::from(delta) / 120).abs() {
+                    fixture.wheel(delta.signum() * 120);
+                }
+                let successive = dial_value(fixture.dial);
+                fixture.reset(start);
+                fixture.wheel(delta);
+                assert_eq!(dial_value(fixture.dial), successive, "start={start}, delta={delta}");
+                assert_eq!(fixture.commits.get(), 1);
+            }
+        }
+        for (start, first, second, expected) in [
+            (0.0, -60i16, -180i16, 49.52), (15.25, 60, 180, 15.79),
+            (0.0, -119, i16::MIN, 0.01), (0.01, 119, i16::MAX, 0.0),
+        ] {
+            fixture.reset(start);
+            fixture.wheel(first);
+            assert_eq!(dial_value(fixture.dial), start);
+            assert_eq!(fixture.commits.get(), 0, "partial messages must not commit");
+            fixture.wheel(second);
+            assert_eq!(dial_value(fixture.dial), expected);
+            assert_eq!(fixture.commits.get(), 1);
+            assert_eq!(wheel_remainder(fixture.dial), (i32::from(first) + i32::from(second)) % 120);
+        }
+        for (start, key, expected) in [
+            (0.0, VK_NEXT_KEY, 50.0), (0.0, VK_DOWN_KEY, 50.0),
+            (15.25, VK_LEFT_KEY, 14.98), (15.25, VK_RIGHT_KEY, 15.52),
+            (15.25, VK_PRIOR_KEY, 21.02), (15.25, VK_NEXT_KEY, 10.21),
+            (0.0, VK_HOME_KEY, 0.01), (0.01, VK_RIGHT_KEY, 0.02),
+        ] {
+            fixture.reset(start);
+            SendMessageW(fixture.dial, WM_KEYDOWN, key, 0);
+            assert_eq!(dial_value(fixture.dial), expected);
+            assert_eq!(fixture.commits.get(), 1);
+        }
+    } }
+
+    #[test]
+    fn dial_steps_grow_with_value_and_start_well_below_a_quarter() {
+        let first = adjusted_rate(0.01, 0.25);
+        assert!(first > 0.01 && first - 0.01 < 0.05, "first step: {first}");
+        let steps: Vec<_> = [0.01, 1.0, 15.0, 30.0, 45.0].into_iter()
+            .map(|rate| adjusted_rate(rate, 0.25) - rate).collect();
+        assert!(steps.windows(2).all(|pair| pair[1] > pair[0]), "{steps:?}");
+    }
+
+    #[test]
+    fn nonlinear_dial_hits_the_requested_landmarks_without_long_decimals() {
+        assert_eq!(position_rate(1.0), 0.01);
+        assert_eq!(position_rate(25.0), 15.0);
+        assert_eq!(position_rate(37.0), 30.0);
+        assert_eq!(position_rate(49.0), 50.0);
+        assert_eq!(position_rate(50.0), 0.0);
+        for rate in (1..=5000).map(|hundredth| hundredth as f64 / 100.0) {
+            assert_eq!(position_rate(dial_position(rate)), rate);
+        }
+        let values: Vec<_> = (0..=4800).map(|n| position_rate(1.0 + n as f64 / 100.0)).collect();
+        assert!(values.windows(2).all(|pair| pair[1] >= pair[0] && pair[1] - pair[0] <= 0.25));
+        assert!(values.iter().all(|rate| *rate == (rate * 100.0).round() / 100.0));
+    }
 
     #[test]
     fn pointer_and_keyboard_scale_have_distinct_unlimited_endpoint() {
-        assert_eq!(rate_at_point(25, 95, 120, 120), Some(1.0));
+        assert_eq!(rate_at_point(25, 95, 120, 120), Some(0.01));
         assert_eq!(rate_at_point(95, 95, 120, 120), Some(0.0));
-        assert_eq!(position_rate(49.0), 49.0);
+        assert_eq!(position_rate(49.0), 50.0);
         assert_eq!(position_rate(50.0), 0.0);
         assert_eq!(dial_position(0.0), 50.0);
         assert_eq!(dial_label(0.0), "Unlim");
@@ -464,9 +648,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             return 0;
         }
         WM_MOUSEWHEEL if dial => {
-            let delta = ((w >> 16) as u16 as i16) as f64 / 120.0;
-            if delta != 0.0 {
-                set_dial_value(hwnd, position_rate((dial_position(dial_value(hwnd)) + delta * 5.0).clamp(1.0, 50.0)));
+            let delta = ((w >> 16) as u16) as i16;
+            let notches = take_wheel_notches(hwnd, delta);
+            if notches != 0 {
+                set_dial_value(hwnd, adjusted_wheel_rate(dial_value(hwnd), notches));
                 commit_dial(hwnd);
             }
             return 0;
@@ -481,7 +666,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             }
         }
         WM_MOUSELEAVE => { RemovePropW(hwnd, wide(HOT).as_ptr()); InvalidateRect(hwnd, std::ptr::null(), 0); }
-        WM_NCDESTROY => { RemovePropW(hwnd, wide(HOT).as_ptr()); RemoveWindowSubclass(hwnd, Some(procedure), id); }
+        WM_NCDESTROY => {
+            RemovePropW(hwnd, wide(HOT).as_ptr());
+            RemovePropW(hwnd, wide(WHEEL_REMAINDER).as_ptr());
+            RemoveWindowSubclass(hwnd, Some(procedure), id);
+        }
         _ => {}
     }
     let result = DefSubclassProc(hwnd, message, w, l);

@@ -21,14 +21,14 @@ fn controls() -> Vec<(i32,&'static str,&'static str,u32,[i32;4])> {
     vec![
         (810,"STATIC","EC probe",0,[20,12,300,30]),
         (chrome::CLOSE,"BUTTON","Close",WS_TABSTOP|BS_OWNERDRAW as u32,[WIDTH-52,12,32,28]),
-        (ID_REG_LBL,"STATIC","Register / hex",0,[20,52,220,22]),
-        (710,"STATIC","Value / hex",0,[260,52,220,22]),
+        (ID_REG_LBL,"STATIC","Register",0,[20,52,220,22]),
+        (710,"STATIC","Value",0,[260,52,220,22]),
         (ID_REG_EDIT,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,[20,78,220,28]),
         (ID_VAL_EDIT,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,[260,78,220,28]),
         (ID_READ,"BUTTON","&Read",WS_TABSTOP|BS_OWNERDRAW as u32,[20,116,220,30]),
         (ID_WRITE,"BUTTON","&Write",WS_TABSTOP|BS_OWNERDRAW as u32,[260,116,220,30]),
-        (708,"STATIC","Hex 00-FF. Writes require confirmation and change hardware state.",0,[20,156,WIDTH-40,36]),
-        (ID_RESULT,"STATIC","No request sent. Select a register to inspect it.",0,[20,196,WIDTH-40,68]),
+        (708,"STATIC","Hex 00-FF. Writes change hardware state.",0,[20,156,WIDTH-40,36]),
+        (ID_RESULT,"STATIC","No request sent.",0,[20,196,WIDTH-40,68]),
     ]
 }
 unsafe fn layout(hwnd: HWND) {
@@ -177,6 +177,16 @@ mod tests {
     }
 
     #[test]
+    fn compact_auxiliary_copy_avoids_repeating_hex_on_both_fields() {
+        let inventory = controls();
+        for (id, label) in [(ID_REG_LBL, "Register"), (710, "Value")] {
+            assert_eq!(inventory.iter().find(|c| c.0 == id).unwrap().2, label);
+        }
+        assert_eq!(inventory.iter().find(|c| c.0 == 708).unwrap().2,
+            "Hex 00-FF. Writes change hardware state.");
+    }
+
+    #[test]
     fn compact_probe_preserves_hex_inputs_actions_and_write_warning() {
         let inventory=controls();
         for id in [ID_REG_EDIT,ID_VAL_EDIT] {
@@ -191,7 +201,7 @@ mod tests {
             assert_eq!(control.3,WS_TABSTOP|BS_OWNERDRAW as u32);
         }
         assert_eq!(inventory.iter().find(|c|c.0==708).unwrap().2,
-            "Hex 00-FF. Writes require confirmation and change hardware state.");
+            "Hex 00-FF. Writes change hardware state.");
     }
 
     #[test]

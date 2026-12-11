@@ -81,7 +81,7 @@ kernel driver drops in behind the same trait.
 - **Unified fans by default:** both follow the hotter sensor through the CPU curve.
   Disable the checkbox for independent CPU/GPU curves.
 - Curve mode and EC auto mode, switchable while running.
-- Optional linear ramp-down rate limit in curve mode; cooling demand increases immediately.
+- Optional fractional ramp-down with short repeating whole-second steps; cooling demand increases immediately.
 - Explicit `Save settings` for the active mode, curves, fan coupling and ramp-down.
 - A configured exit policy on graceful exit/unwind with healthy transport; default MaxFans.
 - Tray icon: an emoji picked by the hottest sensor — snowflake, steam or fire — with a live
@@ -196,13 +196,32 @@ Use `status` over the pipe while the service runs.
 Copy `config.example.toml` to `paveconel.toml` next to the executable and edit it. The service
 resolves the file relative to the binary, not the working directory.
 
-The full client has a `Ramp-down` knob measured in percentage points per second. Its
-positions are 1–49 and Unlim. Unlim means immediate reductions and is stored as zero;
-for example, 10 pp/s limits a fall from 80% to 30% to at
-least five seconds. Only reductions in requested duty are limited. Heating, critical
-temperature and fail-safe cooling can raise the request immediately. This is a linear
-rate limit on the requested duty, not a guarantee of physical fan RPM. EC readback is
-separate. Keyboard and wheel adjustments apply immediately; dragging applies on release.
+The full client has a `Ramp-down` knob measured in average percentage points per second.
+Its finite range is 0.01–50 pp/s, rounded to two decimal places, followed by a separate
+Unlim detent. The continuous scale is `r(x) = x²(250/3 - 60x + 80x²/3)`: half of the
+finite arc gives 15, three quarters give 30, and its end gives 50. Small angular changes
+start at hundredths and increase in effect with the selected rate. Stored zero remains
+the Unlim sentinel, meaning immediate reductions.
+
+Each rate defines an immutable repeating sequence of integer reductions, one entry per
+complete monotonic second. Examples: 0.25 → `[0 0 0 1]`, 0.5 → `[0 1]`, 1.25 →
+`[1 1 1 2]`, and 2.5 → `[2 3]`. At 0.01, the request drops one point every 100 seconds.
+A cycle lasts at most 100 seconds, has the exact selected mean, and keeps cumulative
+rounding error below one percentage point. The UI shows only the rate and direction.
+Polling faster does not accelerate the sequence or lose fractional time; a delayed healthy
+poll applies the elapsed entries together. Missing samples hold the last request and pause
+the sequence clock without adding unavailable time. The target clamps the final reduction.
+A live rate change keeps the outstanding request and restarts the new cycle with no old
+time credit. Auto discards that history; finite curve entry starts conservatively at 100%.
+
+Only reductions in requested duty are limited. Heating, critical temperature and fail-safe
+cooling raise the request immediately. This does not guarantee physical fan RPM; EC readback
+is separate. Arrow keys and wheel notches move equal small angular steps; Page Up/Down
+move a larger angle. Home selects 0.01 and End selects Unlim. Increasing past 50 selects the
+separate Unlim detent; decreasing from Unlim returns to 50. Keyboard and wheel adjustments
+apply immediately; dragging applies on release. Startup config and IPC retain the legacy upper
+bound of 300 pp/s. Old positive off-grid config values are rounded to the nearest hundredth,
+with a 0.01 minimum, not silently reinterpreted as Unlim. New IPC changes require hundredths.
 
 Press `Apply` for curve edits before `Save settings`. The ramp-down knob applies to the
 running service without saving. `Save settings` saves the service's complete active mode,
@@ -224,7 +243,7 @@ writes configuration. No installed service is updated as part of trying the new 
 ```toml
 [fan]
 unify = true             # default: both follow the hotter sensor through the CPU curve
-ramp_down_percent_per_second = 0.0   # 0 = immediate; otherwise maximum drop in percentage points per second
+ramp_down_percent_per_second = 0.0   # 0 = immediate; otherwise average pp/s, max 2 decimals
 
 [fan.cpu]
 function = "(T - 45) * (T - 45) / 12"

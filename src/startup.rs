@@ -207,8 +207,8 @@ mod tests {
         assert!(on,"checking Autostart did not register startup: {on_result}");
         assert!(!off,"unchecking Autostart did not remove startup: {off_result}");
         assert!(available,"Autostart must remain available while the service is offline");
-        assert!(on_result.contains("Autostart enabled"),"{on_result}");
-        assert!(off_result.contains("Autostart disabled"),"{off_result}");
+        assert!(on_result.contains("Autostart on"),"{on_result}");
+        assert!(off_result.contains("Autostart off"),"{off_result}");
     }
     #[test]
     fn autostart_registration_roundtrips_only_in_an_isolated_user_key() {

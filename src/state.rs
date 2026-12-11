@@ -621,7 +621,7 @@ impl Shared {
         if !crate::config::valid_ramp_rate(rate) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ramp_down_percent_per_second must be finite and within 0..=300",
+                "ramp_down_percent_per_second must be within 0..=300 to two decimal places",
             ));
         }
         self.settings.lock().unwrap().mutate(|s| s.ramp_down_percent_per_second = rate);

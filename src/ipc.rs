@@ -9,7 +9,7 @@
 //!     CURVE <expr>       -> "OK\n" | "ERR <why>\n"
 //!     UNIFY on|off       -> "OK\n"
 //!     SETTINGS           -> "OK <ramp_down_percent_per_second>\n" | "ERR <why>\n"
-//!     RAMP_RATE <pps>    -> "OK\n" | "ERR <why>\n" (finite 0..=300 percentage points/s; 0 = immediate)
+//!     RAMP_RATE <pps>    -> "OK\n" | "ERR <why>\n" (finite 0..=300 percentage points/s, max 2 decimals; 0 = immediate)
 //!     SAVE               -> "OK\n" | "ERR <why>\n" (startup-bound config only)
 //!     SETTINGS_V1        -> "OK <revision> <mode> <unify> <ramp> <cpu-bytes> <gpu-bytes> <cpu><gpu>\n"
 //!     SAVE_V1 <revision> -> "OK\n" | "ERR <why>\n" (revision from SETTINGS_V1 on this connection)
@@ -135,7 +135,7 @@ fn parse_ramp_rate(value: &str) -> io::Result<f64> {
     rate.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ramp_down_percent_per_second must be a finite number within 0..=300",
+            "ramp_down_percent_per_second must be within 0..=300 to two decimal places",
         )
     })
 }

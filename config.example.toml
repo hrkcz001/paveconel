@@ -17,8 +17,10 @@ mode = "curve"
 # fan its own curve on its own sensor. On by default to cool the whole region.
 # Set false for independent CPU/GPU curves.
 unify = true
-# Maximum decrease in percentage points per second. 0 makes reductions immediate.
-# Set e.g. 10 to reduce an 80% request to 30% over five seconds.
+# Average decrease in percentage points per second, to two decimals. 0 is immediate.
+# 1.25 repeats integer drops [1, 1, 1, 2], one per complete second.
+# The nonlinear knob spans 0.01..50 plus Unlim; config/IPC retain the upper bound of 300.
+# Old positive off-grid values round to the nearest hundredth with a 0.01 minimum.
 # Cooling demand increases and emergency cooling remain immediate.
 ramp_down_percent_per_second = 0.0
 

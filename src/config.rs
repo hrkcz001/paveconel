@@ -40,7 +40,7 @@ pub struct Config {
     /// fan its own curve on its own sensor. On by default: the user wants both fans to
     /// follow the hotter sensor so the whole region cools as one unit.
     pub unify_fans: bool,
-    /// Linear downward slew limit in percentage points per second; zero is immediate.
+    /// Average downward rate in pp/s, to two decimal places; zero is immediate.
     pub ramp_down_percent_per_second: f64,
     /// Restore the accepted control mode at startup.
     pub start_in_curve: bool,
@@ -127,8 +127,11 @@ fn decode(t: toml::Value) -> Config {
         }
         if let Some(fan) = tab.get("fan").and_then(|x| x.as_table()) {
             if let Some(v) = fan.get("ramp_down_percent_per_second").and_then(number) {
-                if valid_ramp_rate(v) {
-                    cfg.ramp_down_percent_per_second = v;
+                if v.is_finite() && (0.0..=300.0).contains(&v) {
+                    // Old files accepted arbitrary precision. Migrate positive rates
+                    // to the nearest hundredth, never to the zero/unlimited sentinel.
+                    cfg.ramp_down_percent_per_second = if v == 0.0 { 0.0 }
+                        else { ((v * 100.0).round() / 100.0).max(0.01) };
                 }
             }
             if let Some(v) = fan.get("unify").and_then(|x| x.as_bool()) {
@@ -715,6 +718,20 @@ mod tests {
     }
 
     #[test]
+    fn hundredth_rate_contract_preserves_small_rates_and_bounds_cycles() {
+        for rate in [0.0, 0.01, 0.02, 0.07, 0.29, 0.25, 0.5, 1.2, 1.25, 49.75, 50.0, 300.0] {
+            assert!(valid_ramp_rate(rate));
+        }
+        for rate in [0.001, 0.009, 0.011, 12.345, 299.999] {
+            assert!(!valid_ramp_rate(rate), "off-grid rate {rate}");
+        }
+        for (old, expected) in [("1.2", 1.2), ("0.01", 0.01), ("0.001", 0.01), ("12.345", 12.35)] {
+            let cfg = load_fixture(&format!("[fan]\nramp_down_percent_per_second = {old}\n"));
+            assert_eq!(cfg.ramp_down_percent_per_second, expected);
+        }
+    }
+
+    #[test]
     fn loaded_rates_accept_finite_boundaries_and_ignore_invalid_values() {
         for (value, expected) in [("0", 0.0), ("0.5", 0.5), ("300", 300.0), ("12.5", 12.5)] {
             let cfg = load_fixture(&format!("[fan]\nramp_down_percent_per_second = {value}\n"));
@@ -819,7 +836,7 @@ fn number(v: &toml::Value) -> Option<f64> {
 }
 
 pub fn valid_ramp_rate(rate: f64) -> bool {
-    rate.is_finite() && (0.0..=300.0).contains(&rate)
+    rate.is_finite() && (0.0..=300.0).contains(&rate) && rate == (rate * 100.0).round() / 100.0
 }
 
 pub const MAX_CURVE_BYTES: usize = 1024;

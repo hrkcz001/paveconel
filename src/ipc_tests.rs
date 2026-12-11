@@ -238,12 +238,12 @@ fn ramp_down_round_trip_rejects_invalid_arguments_without_mutation() {
     let server_shared = shared.clone();
     let (client, server) = pipe_pair();
     let worker = std::thread::spawn(move || serve_test_connection(server.get(), &server_shared));
-    for seconds in [0.0, 0.5, 300.0, 25.25] {
+    for seconds in [0.0, 0.01, 0.07, 0.29, 0.25, 0.5, 1.2, 1.25, 300.0, 25.25] {
         client.set_ramp_rate(seconds).unwrap();
         assert_eq!(client.settings().unwrap().ramp_down_percent_per_second, seconds);
     }
     for argument in [
-        "", "NaN", "inf", "-inf", "-1", "300.001", "10 extra", " 10", "10 ",
+        "", "NaN", "inf", "-inf", "-1", "300.001", "0.001", "1.234", "12.345", "10 extra", " 10", "10 ",
     ] {
         let response = client.request(&format!("RAMP_RATE {argument}")).unwrap();
         assert!(

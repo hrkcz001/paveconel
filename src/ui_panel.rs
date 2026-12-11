@@ -76,7 +76,10 @@ unsafe fn font(size: i32, _face: &str, dpi: u32) -> HFONT {
 struct Control { id: i32, class: &'static str, text: &'static str, style: u32,
     rect: [i32; 4], font: usize }
 fn hidden(id: i32) -> bool {
-    (!crate::READ_ONLY && id == ID_FN_CUR) || matches!(id, ID_VIEW_MAIN | ID_CURVE | ID_AUTO | ID_RAMP_RATE | ID_RAMP_APPLY
+    hidden_for(crate::READ_ONLY, id)
+}
+fn hidden_for(read_only: bool, id: i32) -> bool {
+    (!read_only && id == ID_FN_CUR) || matches!(id, ID_VIEW_MAIN | ID_CURVE | ID_AUTO | ID_RAMP_RATE | ID_RAMP_APPLY
         | ID_REG_LBL | ID_REG_EDIT | ID_VAL_EDIT | ID_READ | ID_WRITE | 708 | 710
         | ID_HISTORY_CPU | ID_HISTORY_GPU | 715)
 }
@@ -117,7 +120,7 @@ fn controls_for(read_only: bool) -> Vec<Control> {
         add(ID_FN_LBL, "STATIC", "Curve f(T)", 0, [20, 236, 80, 24], 0);
         add(ID_FN_CUR, "EDIT", "Active: --", WS_TABSTOP | ES_READONLY as u32 | ES_AUTOHSCROLL as u32,
             [108, 230, 480, 32], 1);
-        add(ID_RESULT, "STATIC", "Read-only. service unchanged.", 0,
+        add(ID_RESULT, "STATIC", "Read-only.", 0,
             [20, 278, 568, 28], 0);
         add(ID_EXIT, "BUTTON", "E&xit tray", WS_TABSTOP | BS_OWNERDRAW as u32, [20, 348, 148, 32], 0);
         add(709, "STATIC", "Telemetry only", SS_RIGHT as u32, [176, 356, 412, 18], 4);
@@ -128,11 +131,11 @@ fn controls_for(read_only: bool) -> Vec<Control> {
     add(ID_HISTORY,"BUTTON","Full &history",WS_TABSTOP|BS_OWNERDRAW as u32,[584,226,148,28],0);
     add(711,"STATIC","Fan control",0,[36,450,240,26],3);
     add(ID_CONTROL,"BUTTON","&On",WS_TABSTOP|BS_AUTOCHECKBOX as u32,[632,448,84,28],0);
-    add(ID_UNIFY,"BUTTON","&Link fans to hotter sensor",WS_TABSTOP|BS_AUTOCHECKBOX as u32,[36,492,520,26],0);
-    add(ID_FN_LBL,"STATIC","Curve f(T) / requested fan duty",0,[36,528,520,22],0);
+    add(ID_UNIFY,"BUTTON","&Link fans",WS_TABSTOP|BS_AUTOCHECKBOX as u32,[36,492,520,26],0);
+    add(ID_FN_LBL,"STATIC","Curve f(T) / duty %",0,[36,528,520,22],0);
     add(ID_FN_EDIT,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,[36,556,400,32],1);
     add(ID_APPLY,"BUTTON","&Apply",WS_TABSTOP|BS_OWNERDRAW as u32,[448,556,72,32],0);
-    add(ID_RAMP_HINT,"STATIC","Unlim = instant; rises immediate.",0,[36,608,520,26],0);
+    add(ID_RAMP_HINT,"STATIC","Up: instant",0,[36,604,520,24],0);
     add(ID_RAMP_DIAL,"BUTTON","",WS_TABSTOP|BS_OWNERDRAW as u32,[566,512,120,120],0);
     add(714,"STATIC","Ramp-down",windows_sys::Win32::System::SystemServices::SS_CENTER as u32,[566,482,120,22],0);
     // Legacy IDs retain the command/data routes, but have no visible input or tab stop.
@@ -145,7 +148,7 @@ fn controls_for(read_only: bool) -> Vec<Control> {
         add(id,class,text,if class=="EDIT" {ES_AUTOHSCROLL as u32} else {0},
             if matches!(id, ID_FN_CUR | 715) {[36,640,1,1]} else {[0,0,1,1]},0);
     }
-    add(ID_RESULT,"STATIC","Live adjustments are temporary. Save settings to keep them.",0,[32,666,688,40],1);
+    add(ID_RESULT,"STATIC","Live changes are not saved.",0,[32,666,688,40],1);
     add(ID_EXIT,"BUTTON","E&xit tray",WS_TABSTOP|BS_OWNERDRAW as u32,[20,724,148,28],0);
     add(ID_SAVE,"BUTTON","Sa&ve settings",WS_TABSTOP|BS_OWNERDRAW as u32,[256,724,240,28],0);
     add(ID_KILL_SVC,"BUTTON","S&top service",WS_TABSTOP|BS_OWNERDRAW as u32,[584,724,148,28],0);
@@ -434,6 +437,16 @@ unsafe fn draw_panel(hwnd: HWND, dc: HDC) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ramp_hint_has_bottom_padding_inside_the_control_frame() {
+        let full = controls_for(false);
+        let hint = full.iter().find(|c| c.id == ID_RAMP_HINT).unwrap();
+        for dpi in [96, 120, 144, 192] {
+            assert!(scale(hint.rect[1] + hint.rect[3] + 12, dpi) <= scale(640, dpi),
+                "ramp hint crosses the frame at {dpi} DPI");
+        }
+    }
+
     #[test]
     fn curve_apply_is_grouped_and_the_knob_centers_in_the_remaining_space() {
         let full = controls_for(false);
@@ -916,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn ramp_dial_increases_to_unlimited_and_decreases_back_to_49() {
+    fn ramp_dial_increases_to_unlimited_and_decreases_back_to_50() {
         if crate::READ_ONLY { return; }
         unsafe {
             let hwnd = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("dial-unlimited-test").as_ptr(),
@@ -924,7 +937,7 @@ mod tests {
                 GetModuleHandleW(std::ptr::null()), std::ptr::null());
             create(hwnd);
             let dial=GetDlgItem(hwnd,ID_RAMP_DIAL);
-            set_label(hwnd,ID_RAMP_RATE,"49");
+            set_label(hwnd,ID_RAMP_RATE,"50");
             SendMessageW(dial,WM_KEYDOWN,0x27,0);
             let unlimited=super::super::get_text(hwnd,ID_RAMP_RATE);
             SendMessageW(dial,WM_KEYDOWN,0x25,0);
@@ -935,7 +948,7 @@ mod tests {
             let maximum=super::super::get_text(hwnd,ID_RAMP_RATE);
             destroy(hwnd); DestroyWindow(hwnd);
             assert_eq!((unlimited.as_str(),back.as_str(),minimum.as_str(),maximum.as_str()),
-                ("0","49","1","0"));
+                ("0","50","0.01","0"));
         }
     }
 
@@ -951,7 +964,7 @@ mod tests {
             let rate = GetDlgItem(hwnd, ID_RAMP_RATE);
             SetWindowTextW(rate, wide("25").as_ptr());
             SendMessageW(GetDlgItem(hwnd, ID_RAMP_DIAL), WM_KEYDOWN, 0x27, 0);
-            assert_eq!(super::super::get_text(hwnd, ID_RAMP_RATE), "26");
+            assert_eq!(super::super::get_text(hwnd, ID_RAMP_RATE), "25.33");
             destroy(hwnd);
             DestroyWindow(hwnd);
         }
@@ -1116,9 +1129,9 @@ mod tests {
             assert_ne!(control.style & WS_TABSTOP, 0);
         }
         assert_eq!(full.iter().find(|c| c.id == ID_SAVE).unwrap().text, "Sa&ve settings");
-        assert!(full.iter().any(|c| c.text.contains("rises immediate")));
+        assert_eq!(full.iter().find(|c| c.id == ID_RAMP_HINT).unwrap().text, "Up: instant");
         for id in [503,504] {
-            assert!(hidden(id));
+            assert!(hidden_for(false, id));
             assert_eq!(full.iter().find(|c|c.id==id).unwrap().style & WS_TABSTOP,0);
         }
         for id in [503, 504, 505] {
@@ -1131,18 +1144,18 @@ mod tests {
         let full = controls_for(false);
         for (id, expected) in [
             (703, "Temp"), (704, "RPM"), (705, "Set %"), (712, "EC %"),
-            (ID_UNIFY, "&Link fans to hotter sensor"),
+            (ID_UNIFY, "&Link fans"),
             (ID_CONTROL, "&On"), (ID_APPLY, "&Apply"),
             (708, "Hex + value; confirm writes."),
-            (ID_RESULT, "Live adjustments are temporary. Save settings to keep them."),
-            (ID_RAMP_HINT, "Unlim = instant; rises immediate."),
+            (ID_RESULT, "Live changes are not saved."),
+            (ID_RAMP_HINT, "Up: instant"),
             (ID_SAVE, "Sa&ve settings"),
         ] {
             assert_eq!(full.iter().find(|c| c.id == id).unwrap().text, expected, "control {id}");
         }
         let observer = controls_for(true);
         assert_eq!(observer.iter().find(|c| c.id == ID_RESULT).unwrap().text,
-            "Read-only. service unchanged.");
+            "Read-only.");
         assert_eq!(observer.iter().find(|c| c.id == 709).unwrap().text, "Telemetry only");
     }
 
@@ -1151,7 +1164,7 @@ mod tests {
         let full = controls_for(false);
         assert!(!full.iter().any(|control| control.text == "pp/s"),
             "units belong in the rotary value, not a detached label");
-        assert!(full.iter().any(|control| control.text.contains("Unlim = instant")));
+        assert_eq!(full.iter().find(|c| c.id == ID_RAMP_HINT).unwrap().text, "Up: instant");
         assert!(!full.iter().any(|control| control.id == 715 && control.text == "s"));
     }
 
@@ -1204,7 +1217,7 @@ mod tests {
             for history_view in [false, true] {
                 if read_only && history_view { continue; }
                 let visible: Vec<_> = controls.iter().filter(|c| {
-                    !hidden(c.id) && (read_only || history_view || !history_ids.contains(&c.id))
+                    !hidden_for(read_only, c.id) && (read_only || history_view || !history_ids.contains(&c.id))
                 }).collect();
                 for dpi in [96, 120, 144, 192] {
                     for (index, a) in visible.iter().enumerate() {

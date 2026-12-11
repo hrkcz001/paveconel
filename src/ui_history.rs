@@ -22,7 +22,7 @@ const LABEL_CPU: i32 = 813;
 const LABEL_GPU: i32 = 814;
 const CLASS: &str = "paveconel_temperature_history";
 use super::theme::{ACCENT, BG, EDGE, TEXT, MUTED};
-const LEGEND: &str = "5 s candles / open-high-low-close   |   Filled: close >= open; hollow: close < open";
+const LEGEND: &str = "5 s OHLC · filled C >= O; hollow C < O";
 #[cfg(test)]
 std::thread_local! {
     static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -667,17 +667,17 @@ impl History {
     fn view(&mut self, at: Instant, available: bool) -> View {
         self.prune(at);
         let status = if !available || (self.last_event.is_some() && !self.connected) {
-            "Offline — retained history only".into()
+            "Offline — retained".into()
         } else if let Some(last) = self.last_sample {
             let age = at.saturating_duration_since(last).as_secs();
             if age >= 5 { "No recent samples".into() }
-            else { "Receiving samples".into() }
-        } else { "Collecting — waiting for actual samples".into() };
+            else { "Live".into() }
+        } else { "Waiting for samples".into() };
         let rows = std::array::from_fn(|channel| {
             let name = if channel == 0 { "CPU" } else { "GPU" };
             match self.buckets.iter().rev().find_map(|b| b.channels[channel]) {
-                Some(c) => format!("{name} — latest retained candle: O {}  H {}  L {}  C {} °C", c.open, c.high, c.low, c.close),
-                None => format!("{name} — no valid candles"),
+                Some(c) => format!("{name}  O {}  H {}  L {}  C {} °C", c.open, c.high, c.low, c.close),
+                None => format!("{name} — no data"),
             }
         });
         View { now: at, origin: self.origin, buckets: self.buckets.iter().cloned().collect(), status, rows, cache_available: true }
@@ -687,6 +687,10 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_auxiliary_copy_keeps_candle_interval_and_fill_rule() {
+        assert_eq!(LEGEND, "5 s OHLC · filled C >= O; hollow C < O");
+    }
     use std::time::Duration;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     #[test]
@@ -1293,13 +1297,13 @@ mod tests {
             assert_eq!(GetCapture(), capture);
             assert_eq!(window_text(hwnd), "Temperature history");
             assert!(window_text(GetDlgItem(hwnd, LABEL_STATE)).contains("Offline"));
-            assert!(window_text(GetDlgItem(hwnd, LABEL_CPU)).contains("no valid candles"));
+            assert_eq!(window_text(GetDlgItem(hwnd, LABEL_CPU)), "CPU — no data");
             host.state.running.store(true, Ordering::SeqCst);
             host.state.telemetry_ready.store(true, Ordering::SeqCst);
             host.state.history.lock().unwrap().record(Instant::now(), 63, 0);
             SendMessageW(hwnd, WM_TIMER, TIMER, 0);
             assert!(window_text(GetDlgItem(hwnd, LABEL_CPU)).contains("O 63"));
-            assert!(window_text(GetDlgItem(hwnd, LABEL_GPU)).contains("no valid candles"));
+            assert_eq!(window_text(GetDlgItem(hwnd, LABEL_GPU)), "GPU — no data");
             {
                 let _busy = host.state.history.lock().unwrap();
                 SendMessageW(hwnd, WM_TIMER, TIMER, 0);
@@ -1325,18 +1329,18 @@ mod tests {
         let at = Instant::now();
         let mut h = History::new();
         let empty = h.view(at, true);
-        assert!(empty.status.contains("Collecting"));
-        assert_eq!(empty.rows, ["CPU — no valid candles", "GPU — no valid candles"]);
+        assert_eq!(empty.status, "Waiting for samples");
+        assert_eq!(empty.rows, ["CPU — no data", "GPU — no data"]);
         assert!(empty.buckets.is_empty());
         h.record(at, 60, 0);
         let receiving = h.view(at + Duration::from_secs(1), true);
-        assert_eq!(receiving.status, "Receiving samples");
+        assert_eq!(receiving.status, "Live");
         for seconds in [0, 2, 4] {
-            assert_eq!(h.view(at + Duration::from_secs(seconds), true).status, "Receiving samples",
+            assert_eq!(h.view(at + Duration::from_secs(seconds), true).status, "Live",
                 "fresh history status must not expose an elapsed-second counter");
         }
-        assert_eq!(receiving.rows[0], "CPU — latest retained candle: O 60  H 60  L 60  C 60 °C");
-        assert_eq!(receiving.rows[1], "GPU — no valid candles");
+        assert_eq!(receiving.rows[0], "CPU  O 60  H 60  L 60  C 60 °C");
+        assert_eq!(receiving.rows[1], "GPU — no data");
         for seconds in [5, 6, 299] {
             assert_eq!(h.view(at + Duration::from_secs(seconds), true).status, "No recent samples",
                 "stale history must remain distinct without an elapsed-second counter");

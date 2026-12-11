@@ -352,6 +352,155 @@ fn diagnostic_raw_backend_timeout_preserves_phase_and_driver_provenance() {
 }
 
 #[test]
+fn missing_sample_discards_pending_remainder_without_advancing_the_sequence() {
+    struct MissingAfterRemainder<'a> {
+        peer: RegisterIo<'a>,
+        missing: Cell<bool>,
+        attempts: Cell<usize>,
+        recovered: Cell<bool>,
+    }
+    impl IoBackend for MissingAfterRemainder<'_> {
+        fn read_port(&self, port: u16) -> io::Result<u8> {
+            if port == EC_CMD && self.missing.get() {
+                return Ok(0);
+            }
+            self.peer.read_port(port)
+        }
+        fn write_port(&self, port: u16, value: u8) -> io::Result<()> {
+            if port == EC_CMD && self.missing.replace(false) {
+                // The next transaction is a fresh sample attempt; no inline replay.
+                self.recovered.set(true);
+            }
+            if port == EC_DATA && self.peer.command.get() == EC_READ && value == CPU_TEMP {
+                let attempt = self.attempts.get() + 1;
+                self.attempts.set(attempt);
+                match attempt {
+                    // A healthy sample leaves a 0.9 s remainder after the output.
+                    2 => std::thread::sleep(Duration::from_millis(900)),
+                    // The following sample is unavailable; its elapsed time must not be credited.
+                    3 => self.missing.set(true),
+                    // Only the old remainder plus this 0.2 s would cross one second.
+                    5 => std::thread::sleep(Duration::from_millis(200)),
+                    _ => {},
+                }
+            }
+            self.peer.write_port(port, value)
+        }
+        fn name(&self) -> &'static str { "missing-after-remainder" }
+    }
+
+    let cfg = Config { ramp_down_percent_per_second: 1.25, exit_policy: ExitPolicy::Keep,
+        poll_interval_ms: 0, ..Config::default() };
+    let shared = Shared::new("25".into(), "25".into(), false);
+    shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
+    let io = MissingAfterRemainder { peer: RegisterIo::new(&shared, 5),
+        missing: Cell::new(false), attempts: Cell::new(0), recovered: Cell::new(false) };
+    run(&io, &cfg, &shared, false).unwrap();
+    assert!(io.recovered.get(), "the fixture must actually withhold and recover an EC response");
+    assert_eq!(io.peer.duties(), vec![(100, 100); 5],
+        "the unavailable gap must discard the pending subsecond remainder");
+}
+
+#[test]
+fn fractional_rate_uses_a_short_repeating_whole_second_sequence() {
+    for (rate, cycle) in [(0.01, [vec![0.0; 99], vec![1.0]].concat()),
+        (0.1, [vec![0.0; 9], vec![1.0]].concat()),
+        (0.25, vec![0.0, 0.0, 0.0, 1.0]),
+        (0.5, vec![0.0, 1.0]), (0.75, vec![0.0, 1.0, 1.0, 1.0]),
+        (1.25, vec![1.0, 1.0, 1.0, 2.0]), (2.5, vec![2.0, 3.0])] {
+        let now = Instant::now();
+        let mut ramp = RampDown::default();
+        let mut previous = ramp.apply((25.0, 40.0), now, rate);
+        for second in 1..=2 * cycle.len().max(6) as u64 {
+            assert_eq!(ramp.apply((25.0, 40.0), now + Duration::from_millis(second * 1000 - 1), rate),
+                previous, "no decrease before the next complete second at {rate}");
+            let next = ramp.apply((25.0, 40.0), now + Duration::from_secs(second), rate);
+            let delta = cycle[(second as usize - 1) % cycle.len()];
+            assert_eq!(next, (previous.0 - delta, previous.1 - delta), "{rate}, second {second}");
+            previous = next;
+        }
+    }
+}
+
+#[test]
+fn unavailable_gap_discards_subsecond_credit_but_preserves_fractional_phase() {
+    let now = Instant::now();
+    let mut ramp = RampDown::default();
+    assert_eq!(ramp.apply((25.0, 25.0), now, 0.25), (100.0, 100.0));
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(3), 0.25), (100.0, 100.0));
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_millis(3700), 0.25), (100.0, 100.0));
+    assert_eq!(ramp.phase, 3);
+    assert_eq!(ramp.elapsed, Duration::from_millis(700));
+
+    ramp.discard_unavailable_time(now + Duration::from_secs(4));
+    assert_eq!(ramp.phase, 3, "an unavailable sample must preserve the reduction phase");
+    assert_eq!(ramp.elapsed, Duration::ZERO, "an unavailable gap must discard pending subsecond credit");
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_millis(4300), 0.25), (100.0, 100.0),
+        "discarded pre-gap time must not combine with post-gap time");
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(5), 0.25), (99.0, 99.0),
+        "the retained three-quarter phase makes the next whole second reduce by one point");
+}
+
+#[test]
+fn zero_slots_allow_rises_and_linking_preserves_the_immutable_cycle_phase() {
+    let now = Instant::now();
+    let mut ramp = RampDown::default();
+    ramp.apply((25.0, 25.0), now, 0.75);
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(1), 0.75), (100.0, 100.0));
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(4), 0.75), (97.0, 97.0));
+    // The fifth slot has zero reduction, but neither ordinary nor emergency rises wait.
+    assert_eq!(ramp.apply((99.0, 25.0), now + Duration::from_millis(4500), 0.75), (99.0, 97.0));
+    ramp.unify();
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(5), 0.75), (99.0, 99.0));
+    ramp.unify(); // normal unified polling must not restart phase or subsecond time
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(6), 0.75), (98.0, 98.0));
+    assert_eq!(ramp.apply((100.0, 100.0), now + Duration::from_millis(6100), 0.75), (100.0, 100.0));
+    assert_eq!(ramp.apply((25.0, 25.0), now + Duration::from_secs(7), 0.75), (99.0, 99.0));
+}
+
+#[test]
+fn fractional_sequence_catches_up_preserves_subseconds_and_restarts_on_retuning() {
+    let now = Instant::now();
+    let targets = (0.0, 0.0);
+    let mut ramp = RampDown::default();
+    assert_eq!(ramp.apply(targets, now, 1.25), (100.0, 100.0));
+    assert_eq!(ramp.apply(targets, now + Duration::from_millis(3750), 1.25), (97.0, 97.0));
+    assert_eq!(ramp.apply(targets, now + Duration::from_secs(4), 1.25), (95.0, 95.0));
+    // Retuning at a fractional boundary must not borrow old time or cycle phase.
+    assert_eq!(ramp.apply(targets, now + Duration::from_millis(4750), 0.25), (95.0, 95.0));
+    assert_eq!(ramp.apply(targets, now + Duration::from_millis(8749), 0.25), (95.0, 95.0));
+    assert_eq!(ramp.apply(targets, now + Duration::from_millis(8750), 0.25), (94.0, 94.0));
+    assert_eq!(ramp.apply(targets, now + Duration::from_secs(10_000), 0.25), targets);
+}
+
+#[test]
+fn run_fractional_cycle_publishes_the_actual_integer_reductions() {
+    let cfg = Config { ramp_down_percent_per_second: 1.25, exit_policy: ExitPolicy::Keep,
+        poll_interval_ms: 1050, ..Config::default() };
+    let shared = Shared::from_config(&cfg, std::env::temp_dir().join("unused-fractional-cycle.toml"));
+    shared.set_curves("25".into(), "40".into());
+    let io = RegisterIo::new(&shared, 5);
+    run(&io, &cfg, &shared, false).unwrap();
+    let duties = io.duties();
+    assert_eq!(duties.len(), 5);
+    assert_eq!(duties[0], (100, 100));
+    let samples = io.sample_times.borrow();
+    let writes = io.duty_times.borrow();
+    for index in 1..duties.len() {
+        let earliest = samples[index].duration_since(writes[0]).as_secs();
+        let latest = writes[index].duration_since(samples[0]).as_secs();
+        let low = (100_u64.saturating_sub(latest * 5 / 4)).max(40) as u8;
+        let high = (100_u64.saturating_sub(earliest * 5 / 4)).max(40) as u8;
+        assert!((low..=high).contains(&duties[index].0), "tick {index}: {:?}, time {earliest}..={latest}s", duties[index]);
+        assert_eq!(duties[index].0, duties[index].1);
+    }
+    assert!(duties[4].0 <= 95, "four elapsed entries must include the extra fractional point");
+    let mut published = io.published.borrow().clone();
+    published.push(shared.telemetry());
+    assert_eq!(published.iter().map(|t| (t.cpu_set, t.gpu_set)).collect::<Vec<_>>(), duties);
+}
+
+#[test]
 fn decreases_by_configured_percentage_points_per_second() {
     let now = Instant::now();
     let mut ramp = RampDown::default();
@@ -371,7 +520,7 @@ fn rising_targets_bypass_ramp_down_on_each_channel() {
     assert_eq!(decayed, (80.0, 80.0));
     let raised = ramp.apply((90.0, 20.0), now + Duration::from_millis(2100), 10.0);
     assert_eq!(raised.0, 90.0, "CPU acceleration must not wait for ramp-down");
-    assert!(raised.1 < decayed.1, "GPU keeps its own decreasing history");
+    assert_eq!(raised.1, decayed.1, "GPU holds until its next whole-second step");
     let raised = ramp.apply((90.0, 95.0), now + Duration::from_millis(2101), 10.0);
     assert_eq!(raised, (90.0, 95.0));
     assert_eq!(ramp.apply((100.0, 100.0), now + Duration::from_millis(2102), 10.0), (100.0, 100.0));
@@ -379,13 +528,13 @@ fn rising_targets_bypass_ramp_down_on_each_channel() {
 
 #[test]
 fn run_rate_uses_monotonic_elapsed_time_and_publishes_rounded_writes() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
+    let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
         poll_interval_ms: 0, ..Config::default() };
     let shared = Shared::new("25.25".into(), "40.75".into(), false);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = RegisterIo::new(&shared, 2);
     *io.on_sample.borrow_mut() = Some(Box::new(|io| {
-        if io.ticks.get() == 2 { std::thread::sleep(Duration::from_millis(100)); }
+        if io.ticks.get() == 2 { std::thread::sleep(Duration::from_millis(1100)); }
     }));
     run(&io, &cfg, &shared, false).unwrap();
     let duties = io.duties();
@@ -397,8 +546,8 @@ fn run_rate_uses_monotonic_elapsed_time_and_publishes_rounded_writes() {
     let min_dt = samples[1].duration_since(writes[0]).as_secs_f64();
     let max_dt = writes[1].duration_since(samples[0]).as_secs_f64();
     for (target, actual) in [(25.25, duties[1].0), (40.75, duties[1].1)] {
-        let low = (100.0 - cfg.ramp_down_percent_per_second * max_dt).max(target).round() as u8;
-        let high = (100.0 - cfg.ramp_down_percent_per_second * min_dt).max(target).round() as u8;
+        let low = (100.0 - cfg.ramp_down_percent_per_second * max_dt.floor()).max(target).round() as u8;
+        let high = (100.0 - cfg.ramp_down_percent_per_second * min_dt.floor()).max(target).round() as u8;
         assert!((low..=high).contains(&actual), "{actual} not in {low}..={high}");
         assert!(actual < 100 && f64::from(actual) > target);
     }
@@ -410,8 +559,8 @@ fn run_rate_uses_monotonic_elapsed_time_and_publishes_rounded_writes() {
 
 #[test]
 fn auto_transition_discards_curve_history_before_reentry() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
-        poll_interval_ms: 100, ..Config::default() };
+    let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
+        poll_interval_ms: 1050, ..Config::default() };
     let shared = Shared::new("25".into(), "25".into(), true);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = RegisterIo::new(&shared, 4);
@@ -433,8 +582,8 @@ fn auto_transition_discards_curve_history_before_reentry() {
 
 #[test]
 fn enabling_unify_synchronizes_ramp_down_at_the_higher_channel_history() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
-        poll_interval_ms: 100, ..Config::default() };
+    let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
+        poll_interval_ms: 1050, ..Config::default() };
     let shared = Shared::new("25".into(), "75".into(), false);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = RegisterIo::new(&shared, 3);
@@ -568,7 +717,7 @@ fn zero_rate_preserves_immediate_curve_writes() {
 
 #[test]
 fn live_rate_change_retains_outstanding_history_without_reseeding_maximum() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
+    let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
         poll_interval_ms: 0, ..Config::default() };
     let shared = Shared::from_config(&cfg, std::env::temp_dir().join("unused-live-rate.toml"));
     shared.set_curves("25".into(), "40".into());
@@ -576,7 +725,7 @@ fn live_rate_change_retains_outstanding_history_without_reseeding_maximum() {
     let io = RegisterIo::new(&shared, 3);
     *io.on_sample.borrow_mut() = Some(Box::new(|io| {
         if io.ticks.get() == 2 {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(1100));
             io.shared.set_ramp_down_percent_per_second(10.0).unwrap();
         }
     }));
@@ -584,17 +733,7 @@ fn live_rate_change_retains_outstanding_history_without_reseeding_maximum() {
     let duties = io.duties();
     assert_eq!(duties[0], (100, 100));
     assert!(duties[1].0 < 100 && duties[1].1 < 100);
-    for (previous, actual, target) in [
-        (duties[1].0, duties[2].0, 25.0), (duties[1].1, duties[2].1, 40.0),
-    ] {
-        let samples = io.sample_times.borrow();
-        let writes = io.duty_times.borrow();
-        let max_dt = writes[2].duration_since(samples[1]).as_secs_f64();
-        // Previous bytes bracket the unrounded history to within half a point.
-        let minimum = (f64::from(previous) - 0.5 - 10.0 * max_dt).max(target).round() as u8;
-        assert!((minimum..=previous).contains(&actual),
-            "live retuning must continue from prior history: {previous} -> {actual}");
-    }
+    assert_eq!(duties[2], duties[1], "retuning resets the cycle clock, not the outstanding request");
 }
 
 #[test]
@@ -613,8 +752,8 @@ fn live_disabling_decay_applies_lower_targets_on_the_next_snapshot() {
 
 #[test]
 fn run_live_rises_interrupt_decay_without_waiting() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
-        poll_interval_ms: 100, ..Config::default() };
+    let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
+        poll_interval_ms: 1050, ..Config::default() };
     let shared = Shared::new("25".into(), "40".into(), false);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = RegisterIo::new(&shared, 3);
@@ -632,8 +771,8 @@ fn run_live_rises_interrupt_decay_without_waiting() {
 #[test]
 fn emergency_telemetry_jumps_to_maximum_during_active_decay() {
     for temperature in [0, 90, 105, 255] {
-        let cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
-            poll_interval_ms: 20, ..Config::default() };
+        let cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
+            poll_interval_ms: 1050, ..Config::default() };
         let shared = Shared::new("25".into(), "40".into(), false);
         shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
         let io = RegisterIo::new(&shared, 3);
@@ -667,8 +806,8 @@ fn implausible_telemetry_overrides_auto_with_maximum_fans() {
 #[test]
 fn evaluation_fail_safe_is_not_limited_by_decay_or_curve_maximum() {
     for unify in [false, true] {
-        let mut cfg = Config { ramp_down_percent_per_second: 300.0, exit_policy: ExitPolicy::Keep,
-            poll_interval_ms: 100, ..Config::default() };
+        let mut cfg = Config { ramp_down_percent_per_second: 30.0, exit_policy: ExitPolicy::Keep,
+            poll_interval_ms: 1050, ..Config::default() };
         cfg.cpu.max_duty = 75.0;
         cfg.gpu.max_duty = 75.0;
         let shared = Shared::new("25".into(), "40".into(), unify);
@@ -703,7 +842,7 @@ fn transport_failure_during_decay_still_suppresses_all_exit_io() {
         }
         fn name(&self) -> &'static str { "faulting-register-fixture" }
     }
-    let cfg = Config { ramp_down_percent_per_second: 300.0, poll_interval_ms: 20, ..Config::default() };
+    let cfg = Config { ramp_down_percent_per_second: 30.0, poll_interval_ms: 1050, ..Config::default() };
     let shared = Shared::new("25".into(), "40".into(), false);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = FaultDuringWrite { peer: RegisterIo::new(&shared, 3), failed: Cell::new(false) };
@@ -717,7 +856,7 @@ fn transport_failure_during_decay_still_suppresses_all_exit_io() {
 
 #[test]
 fn max_fans_exit_policy_bypasses_an_active_decay() {
-    let cfg = Config { ramp_down_percent_per_second: 300.0, poll_interval_ms: 20, ..Config::default() };
+    let cfg = Config { ramp_down_percent_per_second: 30.0, poll_interval_ms: 1050, ..Config::default() };
     let shared = Shared::new("25".into(), "40".into(), false);
     shared.set_ramp_down_percent_per_second(cfg.ramp_down_percent_per_second).unwrap();
     let io = RegisterIo::new(&shared, 2);

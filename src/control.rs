@@ -184,6 +184,9 @@ fn write_duties(ec: &Ec, t: &Telemetry, duties: (f64, f64)) -> io::Result<(f64, 
 #[derive(Default)]
 struct RampDown {
     history: Option<((f64, f64), Instant)>,
+    elapsed: Duration,
+    phase: u64,
+    rate: Option<u64>,
 }
 
 impl RampDown {
@@ -195,17 +198,39 @@ impl RampDown {
         }
     }
 
+    fn discard_unavailable_time(&mut self, now: Instant) {
+        self.elapsed = Duration::ZERO;
+        if let Some((_, at)) = self.history.as_mut() {
+            *at = now;
+        }
+    }
+
     fn apply(&mut self, targets: (f64, f64), now: Instant, rate_pps: f64) -> (f64, f64) {
-        let output = if rate_pps.is_finite() && rate_pps > 0.0 {
+        // Hundredth-point rates generate a balanced cycle of at most 100 seconds.
+        let rate = if rate_pps.is_finite() && rate_pps > 0.0 {
+            Some((rate_pps.clamp(0.01, 300.0) * 100.0).round() as u64)
+        } else { None };
+        if self.rate != rate {
+            self.elapsed = Duration::ZERO;
+            self.phase = 0;
+            self.rate = rate;
+            // A live change keeps the last output, not elapsed credit at the old rate.
+            if let Some((_, at)) = self.history.as_mut() { *at = now; }
+        }
+        let output = if let Some(rate) = rate {
             match self.history {
                 Some((previous, at)) => {
-                    let reduction = rate_pps * now.saturating_duration_since(at).as_secs_f64();
+                    self.elapsed = self.elapsed.saturating_add(now.saturating_duration_since(at));
+                    let seconds = self.elapsed.as_secs();
+                    self.elapsed -= Duration::from_secs(seconds);
+                    // floor((phase + seconds) * rate / 100) - floor(phase * rate / 100).
+                    // u128 bounds even a Duration::MAX jump without a catch-up loop.
+                    let total = (u128::from(self.phase) + u128::from(seconds)) * u128::from(rate) / 100;
+                    let reduction = (total - u128::from(self.phase * rate / 100)) as f64;
+                    self.phase = (self.phase + seconds % 100) % 100;
                     let channel = |target: f64, previous: f64| {
-                        if previous <= target {
-                            target
-                        } else {
-                            (previous - reduction).max(target)
-                        }
+                        if previous <= target { target }
+                        else { (previous - reduction).max(target) }
                     };
                     (channel(targets.0, previous.0), channel(targets.1, previous.1))
                 }
@@ -245,6 +270,7 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
                 shared.set_error(format!("EC sample unavailable; holding last fan request; retry next cycle: {e}"));
                 if verbose { eprintln!("{}", shared.error()); }
                 sample_missing = true;
+                ramp.discard_unavailable_time(Instant::now());
                 std::thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
                 continue;
             }
@@ -265,6 +291,7 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
                         shared.set_error(format!("EC diagnostic sample unavailable; holding last fan request; retry next cycle: {e}"));
                         if verbose { eprintln!("{}", shared.error()); }
                         sample_missing = true;
+                        ramp.discard_unavailable_time(Instant::now());
                         std::thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
                         continue 'control;
                     }
@@ -294,9 +321,9 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
         } else { settings.mode };
         let now = Instant::now();
         if sample_missing {
-            // Preserve the last output, but do not credit unavailable time toward a
-            // ramp-down reduction when a complete fresh sample finally arrives.
-            if let Some((_, at)) = ramp.history.as_mut() { *at = now; }
+            // Preserve the last output and restart the sequence clock at the first
+            // complete sample after unavailable telemetry.
+            ramp.discard_unavailable_time(now);
             sample_missing = false;
         }
         match mode {

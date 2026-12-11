@@ -364,7 +364,7 @@ fn parse_hex_u8(s: &str) -> Option<u8> {
 fn parse_ramp_rate(text: &str) -> Option<f64> {
     if text.chars().any(char::is_control) { return None; }
     let value = text.trim().parse::<f64>().ok()?;
-    (value.is_finite() && (0.0..=300.0).contains(&value)).then_some(value)
+    (value.is_finite() && (0.0..=300.0).contains(&value) && value == (value * 100.0).round() / 100.0).then_some(value)
 }
 
 fn svc_label(state: SvcState) -> &'static str {
@@ -478,8 +478,9 @@ fn refresh(hwnd: HWND, state: &AppState) {
         if replace {
             set_label(hwnd, panel::ID_RAMP_RATE, &text);
         }
-        let active = if rate == 0.0 { "Unlim".into() } else { format!("{rate} pp/s") };
-        set_label(hwnd, panel::ID_RAMP_HINT, &format!("Down {active} · up instant · Unlim = instant"));
+        let hint = if rate == 0.0 { "Down: instant".into() }
+            else { format!("Down: {rate} pp/s · up: instant") };
+        set_label(hwnd, panel::ID_RAMP_HINT, &hint);
     }
     if connected {
         let text = get_text(hwnd, panel::ID_RAMP_RATE);
@@ -752,7 +753,7 @@ fn save_settings_with_review(state: &AppState, review: impl FnOnce(&str) -> std:
         client.save_settings_v1(revision).map_err(|error| std::io::Error::new(error.kind(), format!(
             "{error}; disk may already contain the captured snapshot; click Save settings to try again")))
     })?;
-    Ok("Settings saved · loads at service start.".into())
+    Ok("Settings saved.".into())
 }
 
 fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) -> std::io::Result<bool>) {
@@ -766,7 +767,7 @@ fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) 
     if read_only && (matches!(cmd, CMD_CURVE | CMD_AUTO)
         || matches!(id, ID_CURVE | ID_AUTO | panel::ID_CONTROL | ID_APPLY | ID_UNIFY
             | ID_READ | ID_WRITE | ID_KILL_SVC | panel::ID_RAMP_APPLY | panel::ID_SAVE | panel::ID_AUTOSTART)) {
-        set_result_label(hwnd, "Read-only · service unchanged.");
+        set_result_label(hwnd, "Read-only.");
         return;
     }
     let unify_checked = || unsafe {
@@ -779,8 +780,8 @@ fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) 
             let result = crate::startup::set_enabled(enabled);
             sync_autostart(hwnd,state);
             report_command_result(hwnd,"Autostart",result.map(|_| if enabled {
-                "Autostart enabled · tray starts at Windows sign-in.".into()
-            } else { "Autostart disabled · tray will not start at Windows sign-in.".into() }));
+                "Autostart on.".into()
+            } else { "Autostart off.".into() }));
         }
         CMD_SHOW => unsafe {
             ShowWindow(hwnd, SW_RESTORE);
@@ -809,8 +810,8 @@ fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) 
             });
             if let Ok(actual)=&result { *state.snapshot.lock().unwrap()=actual.clone(); }
             report_command_result(hwnd,"Mode",result.map(|_|if on {
-                "Curve requested · effective mode unknown".into()
-            } else {"EC auto requested · effective mode unknown".into()}));
+                "Curve requested; not verified".into()
+            } else {"EC auto requested; not verified".into()}));
             unsafe {windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);}
         }
         _ if id == ID_EXIT => unsafe {
@@ -885,7 +886,7 @@ fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) 
         }
         _ if id == panel::ID_RAMP_APPLY => {
             let Some(rate) = parse_ramp_rate(&get_text(hwnd, panel::ID_RAMP_RATE)) else {
-                set_result_label(hwnd, "Use 0 to 300 pp/s; 0 = instant.");
+                set_result_label(hwnd, "Use 0 to 300 pp/s, max 2 decimals; 0 = instant.");
                 return;
             };
             let result = client_command(state, |c| {
@@ -899,7 +900,7 @@ fn handle_command_with_review(hwnd: HWND, cmd: usize, review: impl FnOnce(&str) 
             if let Ok(actual) = &result {
                 *state.ramp_rate.lock().unwrap() = Ok(*actual);
             }
-            report_command_result(hwnd, "Ramp-down", result.map(|_| "Ramp-down accepted · save to keep it.".into()));
+            report_command_result(hwnd, "Ramp-down", result.map(|_| "Ramp-down accepted · not saved.".into()));
         }
         _ if id == panel::ID_SAVE => {
             let draft = get_text(hwnd, ID_FN_EDIT);
@@ -1083,7 +1084,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 #[allow(unused_imports)] // The full binary owns the service-backed integration fixture.
-pub(crate) use command_failure_tests::{exercise_ramp_save, exercise_curve_save, exercise_reviewed_save, exercise_native_save, exercise_autostart};
+pub(crate) use command_failure_tests::{exercise_ramp_save, exercise_curve_save, exercise_reviewed_save, exercise_native_save, exercise_autostart, exercise_fractional_inputs};
 
 #[cfg(test)]
 mod command_failure_tests {
@@ -1206,13 +1207,72 @@ mod command_failure_tests {
         *window.state.client.lock().unwrap() = Some(client);
         set_label(window.hwnd, ID_FN_EDIT, "");
         refresh(window.hwnd, &window.state);
-        set_label(window.hwnd, panel::ID_RAMP_RATE, &(rate-1.0).to_string());
-        unsafe { SendMessageW(GetDlgItem(window.hwnd,panel::ID_RAMP_DIAL),WM_KEYDOWN,0x27,0); }
+        set_label(window.hwnd, panel::ID_RAMP_RATE, &rate.to_string());
+        unsafe { SendMessageW(window.hwnd, WM_COMMAND, panel::ID_RAMP_APPLY as usize, 0); }
         let ramp_result = get_text(window.hwnd, ID_RESULT);
         before_save();
         handle_command_with_review(window.hwnd, panel::ID_SAVE as usize, |_| Ok(true));
         let save_result = get_text(window.hwnd, ID_RESULT);
         (ramp_result, save_result)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn exercise_fractional_inputs(client: IpcClient, check: impl Fn(f64)) {
+        let window = CommandWindow::new();
+        *window.state.ramp_rate.lock().unwrap() = Ok(client.settings().unwrap().ramp_down_percent_per_second);
+        *window.state.snapshot.lock().unwrap() = client.status().unwrap();
+        *window.state.client.lock().unwrap() = Some(client);
+        refresh(window.hwnd, &window.state);
+        let dial = unsafe { GetDlgItem(window.hwnd, panel::ID_RAMP_DIAL) };
+        let verify = |expected| {
+            assert_eq!(parse_ramp_rate(&get_text(window.hwnd, panel::ID_RAMP_RATE)), Some(expected));
+            assert_eq!(*window.state.ramp_rate.lock().unwrap(), Ok(expected));
+            check(expected);
+        };
+        verify(1.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x27, 0); }
+        verify(1.09);
+        for _ in 0..8 {
+            unsafe { SendMessageW(dial, WM_MOUSEWHEEL, 15usize << 16, 0); }
+        }
+        verify(1.18);
+        for _ in 0..8 {
+            unsafe { SendMessageW(dial, WM_MOUSEWHEEL, (-15i16 as u16 as usize) << 16, 0); }
+        }
+        verify(1.09);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x23, 0); }
+        verify(0.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x25, 0); }
+        verify(50.0);
+        // Increasing past the finite maximum enters the separate Unlim detent.
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x27, 0); }
+        verify(0.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x25, 0); }
+        verify(50.0);
+        unsafe { SendMessageW(dial, WM_MOUSEWHEEL, 120usize << 16, 0); }
+        verify(0.0);
+        unsafe { SendMessageW(dial, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, 0); }
+        verify(50.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x21, 0); }
+        verify(0.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x22, 0); }
+        verify(50.0);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x24, 0); }
+        verify(0.01);
+        unsafe { SendMessageW(dial, WM_KEYDOWN, 0x25, 0); }
+        verify(0.01);
+        // Real pointer callbacks on the same 120 logical-pixel dial as production.
+        unsafe {
+            SetWindowPos(dial, std::ptr::null_mut(), 0, 0, 120, 120, SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(dial, WM_LBUTTONDOWN, 1, 10 | (60 << 16));
+        }
+        check(0.01); // drag is a draft until release
+        unsafe { SendMessageW(dial, WM_LBUTTONUP, 0, 10 | (60 << 16)); }
+        let pointer = widgets::dial_label(parse_ramp_rate(&get_text(window.hwnd, panel::ID_RAMP_RATE)).unwrap());
+        assert_eq!(pointer, "2.14");
+        verify(2.14);
+        unsafe { SendMessageW(window.hwnd, WM_COMMAND, panel::ID_SAVE as usize, 0); }
+        assert!(get_text(window.hwnd, ID_RESULT).contains("Settings saved"));
     }
 
     #[allow(dead_code)]
@@ -1585,7 +1645,7 @@ mod command_failure_tests {
             history::set_visible(window.hwnd, true).unwrap();
             let full = GetPropW(window.hwnd, wide("paveconel.history.window").as_ptr()) as HWND;
             let before = [811, 813, 814].map(|id| get_text(full, id));
-            assert!(before[0].contains("Receiving samples"));
+            assert_eq!(before[0], "Live");
             update_telemetry(&window.state, None);
             window.state.snapshot.lock().unwrap().cpu_temp = 100;
             refresh(window.hwnd, &window.state);
@@ -1689,7 +1749,7 @@ mod command_failure_tests {
             let property = wide("paveconel.history.window");
             let history = GetPropW(window.hwnd, property.as_ptr()) as HWND;
             assert!(!history.is_null(), "History command did not create a window");
-            assert!(get_text(history, 813).contains("no valid candles"),
+            assert_eq!(get_text(history, 813), "CPU — no data",
                 "the cached default snapshot must not become a history sample");
             assert!(window.state.client.lock().unwrap().is_none());
             SendMessageW(history, WM_CLOSE, 0, 0);
@@ -2018,9 +2078,19 @@ mod command_failure_tests {
     }
 
     #[test]
+    fn ramp_hint_is_one_line_with_rate_units_and_no_diagnostic_cycle() {
+        let window = CommandWindow::new();
+        for rate in [0.01, 0.25, 0.5, 1.25, 2.5, 50.0] {
+            *window.state.ramp_rate.lock().unwrap() = Ok(rate);
+            refresh(window.hwnd, &window.state);
+            assert_eq!(get_text(window.hwnd, panel::ID_RAMP_HINT), format!("Down: {rate} pp/s · up: instant"));
+        }
+    }
+
+    #[test]
     fn ramp_down_rejects_invalid_rate_before_transport() {
         let window = CommandWindow::new();
-        for value in ["", "NaN", "inf", "-1", "301", "10 20", "10\nSAVE"] {
+        for value in ["", "NaN", "inf", "-1", "301", "0.001", "1.234", "12.345", "10 20", "10\nSAVE"] {
             set_label(window.hwnd, panel::ID_RAMP_RATE, value);
             set_label(window.hwnd, ID_RESULT, "previous result");
             handle_command(window.hwnd, panel::ID_RAMP_APPLY as usize);

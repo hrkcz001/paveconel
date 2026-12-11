@@ -9,6 +9,21 @@ use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn fractional_knob_callbacks_apply_live_but_only_explicit_save_persists() {
+    with_review_fixture(|client, shared, path| {
+        shared.set_ramp_down_percent_per_second(1.0).unwrap();
+        crate::ui::exercise_fractional_inputs(client, |expected| {
+            assert_eq!(shared.runtime_settings().ramp_down_percent_per_second, expected);
+            assert!(!path.exists(), "knob input silently persisted defaults");
+        });
+        let cfg = crate::config::load_checked(path).unwrap();
+        assert_eq!(cfg.ramp_down_percent_per_second, 2.14);
+        assert_eq!(crate::state::Shared::from_config(&cfg, path.into()).runtime_settings()
+            .ramp_down_percent_per_second, 2.14);
+    });
+}
+
+#[test]
 fn native_save_persists_in_one_click_without_creating_a_confirmation_window() {
     use std::cell::Cell;
     use windows_sys::Win32::Foundation::{SetLastError, ERROR_NOT_ENOUGH_MEMORY, LPARAM, LRESULT, WPARAM};
