@@ -14,7 +14,7 @@
 // key, and Windows would also list a stray `conhost` startup entry. Building as a GUI
 // subsystem removes that; CLI subcommands re-attach to the parent console in
 // `attach_console`.
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod config;
 mod control;

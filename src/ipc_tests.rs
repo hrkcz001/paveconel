@@ -2,6 +2,96 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 #[test]
+fn authorization_errors_deny_settings_and_persistence_without_losing_public_reads() {
+    let path = std::env::temp_dir().join(format!("paveconel-auth-{}-{}.toml",
+        std::process::id(), NEXT_PIPE.fetch_add(1, Ordering::Relaxed)));
+    let shared = Arc::new(Shared::from_config(&crate::config::Config::default(), path.clone()));
+    let before = shared.runtime_settings();
+    let s = shared.clone();
+    let (client, server) = pipe_pair();
+    let worker = std::thread::spawn(move || handle_connection_with_authorizer(server.get(), &s,
+        || Err(io::Error::other("token query failed"))));
+    let settings = client.settings_v1().unwrap();
+    for cmd in ["MODE auto".to_owned(), "CURVE T+1".to_owned(), "UNIFY off".to_owned(),
+        "RAMP_RATE 4".to_owned(), "SAVE".to_owned(), format!("SAVE_V1 {}", settings.revision)] {
+        assert_eq!(client.request(&cmd).unwrap(), "ERR access denied", "{cmd}");
+    }
+    assert!(client.settings().is_ok());
+    assert!(client.status().is_ok());
+    drop(client);
+    worker.join().unwrap();
+    assert_eq!(shared.runtime_settings(), before);
+    assert!(!path.exists());
+}
+
+#[test]
+fn authorization_is_rechecked_for_every_mutation() {
+    let shared = Arc::new(Shared::new("T".into(), "T".into(), true));
+    let s = shared.clone();
+    let (client, server) = pipe_pair();
+    let worker = std::thread::spawn(move || {
+        let mut count = 0;
+        handle_connection_with_authorizer(server.get(), &s, || {
+            count += 1;
+            Ok(count != 2)
+        });
+        count
+    });
+    assert_eq!(client.request("MODE auto").unwrap(), "OK");
+    assert!(client.status().is_ok());
+    assert_eq!(client.request("MODE curve").unwrap(), "ERR access denied");
+    assert_eq!(shared.runtime_settings().mode, Mode::Auto);
+    assert_eq!(client.request("MODE curve").unwrap(), "OK");
+    drop(client);
+    assert_eq!(worker.join().unwrap(), 3);
+    assert_eq!(shared.runtime_settings().mode, Mode::Curve);
+}
+
+#[test]
+fn real_token_query_reverts_before_dispatch() {
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+    let (client, server) = pipe_pair_with_sqos(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+    let worker = std::thread::spawn(move || {
+        read_line(server.get()).unwrap();
+        let allowed = security::authorize_controller(server.get()).unwrap();
+        let mut token = std::ptr::null_mut();
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+        let error = io::Error::last_os_error();
+        if opened != 0 { unsafe { CloseHandle(token); } }
+        reply(server.get(), if allowed { "OK controller" } else { "OK observer" });
+        // Keep the pipe alive until the client has consumed the reply and closed.
+        let _ = read_line(server.get());
+        (opened, error.raw_os_error())
+    });
+    let result = client.request("MODE auto").unwrap();
+    let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
+    assert_eq!(result, if admin { "OK controller" } else { "OK observer" });
+    drop(client);
+    assert_eq!(worker.join().unwrap(), (0, Some(1008))); // ERROR_NO_TOKEN
+}
+
+
+#[test]
+fn denied_peer_cannot_change_mode_and_next_status_stays_framed() {
+    let shared = Arc::new(Shared::new("T".into(), "T".into(), true));
+    let before = shared.runtime_settings();
+    let s = shared.clone();
+    let (client, server) = pipe_pair();
+    let worker = std::thread::spawn(move || {
+        handle_connection_with_authorizer(server.get(), &s, || Ok(false));
+    });
+    let result = client.request("MODE auto").unwrap();
+    let status = client.status().unwrap();
+    drop(client);
+    worker.join().unwrap();
+    assert_eq!(result, "ERR access denied");
+    assert_eq!(status.mode, 1);
+    assert_eq!(shared.runtime_settings(), before);
+}
+
+#[test]
 fn missing_sample_does_not_publish_cached_telemetry_as_live() {
     let shared = Shared::new("T".into(), "T".into(), true);
     shared.set_telemetry(crate::control::Telemetry { cpu_temp: 77, ..Default::default() });
@@ -358,6 +448,10 @@ impl Drop for TestPipe {
 }
 
 fn pipe_pair() -> (IpcClient, TestPipe) {
+    pipe_pair_with_sqos(0)
+}
+
+fn pipe_pair_with_sqos(sqos: u32) -> (IpcClient, TestPipe) {
     let name = format!(
         r"\\.\pipe\paveconel.ipc-test.{}.{}",
         std::process::id(),
@@ -387,11 +481,11 @@ fn pipe_pair() -> (IpcClient, TestPipe) {
     let client = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_READ_WRITE,
+            0xC000_0000,
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OVERLAPPED | sqos,
             std::ptr::null_mut(),
         )
     };
@@ -406,6 +500,35 @@ fn pipe_pair() -> (IpcClient, TestPipe) {
     assert!(connected, "{}", io::Error::last_os_error());
     // Use the same test-only ownership seam as hidden native UI integration tests.
     (unsafe { IpcClient::from_test_handle(client) }, server)
+}
+
+#[test]
+fn production_handler_denies_anonymous_mutation_but_keeps_status() {
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
+    let shared = Arc::new(Shared::new("T".into(), "T".into(), true));
+    let before = shared.runtime_settings();
+    let s = shared.clone();
+    let (client, server) = pipe_pair_with_sqos(SECURITY_SQOS_PRESENT);
+    let worker = std::thread::spawn(move || handle_connection(server.get(), &s));
+    let result = client.request("MODE auto").unwrap();
+    let status = client.status().unwrap();
+    drop(client);
+    worker.join().unwrap();
+    assert_eq!(result, "ERR access denied");
+    assert_eq!(status.mode, 1);
+    assert_eq!(shared.runtime_settings(), before);
+}
+
+#[test]
+fn listener_refuses_an_existing_pipe_name() {
+    let name = wide(&format!(r"\\.\pipe\paveconel.first-test.{}.{}",
+        std::process::id(), NEXT_PIPE.fetch_add(1, Ordering::Relaxed)));
+    let anchor = security::create_listener(&name, true).unwrap();
+    let second_first = security::create_listener(&name, true);
+    let next = security::create_listener(&name, false);
+    assert!(second_first.is_err(), "server attached to a pre-existing pipe");
+    assert!(next.is_ok(), "server could not retain its next listening instance");
+    drop(anchor);
 }
 
 #[test]

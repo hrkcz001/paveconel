@@ -32,21 +32,24 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR,
-};
+
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    SECURITY_SQOS_PRESENT, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, DisconnectNamedPipe,
 };
+#[cfg(test)]
+use windows_sys::Win32::{Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+    System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT}};
 
 use crate::state::{Mode, RuntimeSettings, Shared};
+
+#[path = "ipc_security.rs"]
+mod security;
 
 #[cfg(test)]
 #[path = "ipc_tests.rs"]
@@ -58,7 +61,8 @@ mod transport_tests;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\paveconel";
 
-const GENERIC_READ_WRITE: u32 = 0xC000_0000;
+// No generic write: it includes FILE_CREATE_PIPE_INSTANCE for named pipes.
+const GENERIC_READ_WRITE: u32 = 0x0010_0003;
 const MAX_STATUS_BYTES: usize = 4096;
 // One budget for the entire client write plus framed reply, never per transfer.
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -295,10 +299,18 @@ fn parse_snapshot(line: &str) -> io::Result<Snapshot> {
 /// The caller retains ownership and must never send STOP or hardware commands.
 #[cfg(test)]
 pub(crate) fn serve_test_connection(pipe: HANDLE, shared: &Shared) {
-    handle_connection(pipe, shared);
+    handle_connection_with_authorizer(pipe, shared, || Ok(true));
 }
 
 fn handle_connection(pipe: HANDLE, shared: &Shared) {
+    handle_connection_with_authorizer(pipe, shared, || security::authorize_controller(pipe));
+}
+
+fn handle_connection_with_authorizer(
+    pipe: HANDLE,
+    shared: &Shared,
+    mut authorize: impl FnMut() -> io::Result<bool>,
+) {
     // A revision is valid only on the connection that obtained it; a restart or
     // reconnect cannot accidentally reuse the same numeric revision.
     let mut observed_revision = None;
@@ -320,6 +332,14 @@ fn handle_connection(pipe: HANDLE, shared: &Shared) {
         let cmd = parts.next().unwrap_or("");
         let raw_arg = parts.next().unwrap_or("");
         let arg = raw_arg.trim();
+        // Only these cached/in-memory reads are public. Every other verb is denied
+        // before any settings, persistence, SCM or register-queue side effect.
+        if !matches!(cmd, "STATUS" | "SETTINGS" | "SETTINGS_V1" | "BYE")
+            && !authorize().unwrap_or(false)
+        {
+            reply(pipe, "ERR access denied");
+            continue;
+        }
         match cmd {
             "STATUS" => reply(pipe, &snapshot_line(shared)),
             "SETTINGS" if arg.is_empty() => reply(
@@ -434,58 +454,40 @@ fn wait_reg(shared: &Shared, reg: u8) -> Option<u8> {
     None
 }
 
-/// Named-pipe server. Runs until `stop` is set, serving one connection at a time.
+/// Named-pipe server; hold the next listener before releasing a connected one.
 pub fn run_server(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     let name = wide(PIPE_NAME);
-    // Existing permissive local interface: unprivileged clients can change fan settings
-    // and stop the service. SAVE is restricted to the server's startup-bound config,
-    // never a client-selected path. Arbitrary register writes are disabled, not made
-    // safe by this DACL. Restricting the remaining interface is separate work.
-    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    unsafe {
-        let p = &mut sd as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void;
-        InitializeSecurityDescriptor(p, 1); // SECURITY_DESCRIPTOR_REVISION
-        SetSecurityDescriptorDacl(p, 1, std::ptr::null(), 0);
-    }
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: &mut sd as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void,
-        bInheritHandle: 0,
+    let mut listener = match security::create_listener(&name, true) {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            eprintln!("IPC listener refused: {error}");
+            return;
+        }
     };
     while !stop.load(Ordering::SeqCst) {
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
-                2000,
-                &sa,
-            )
-        };
-        if pipe == INVALID_HANDLE_VALUE {
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        }
+        let pipe = listener.as_raw_handle();
         let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0 }
             || unsafe { GetLastError() == 0x217 }; // ERROR_PIPE_CONNECTED
         if !connected {
-            unsafe { CloseHandle(pipe) };
+            unsafe { DisconnectNamedPipe(pipe); }
+            std::thread::sleep(Duration::from_millis(50));
             continue;
         }
-        // Serve each client on its own thread, so the tray holding a connection does not
-        // lock out the CLI (`paveconel status`); PIPE_UNLIMITED_INSTANCES lifts the cap.
-        let conn_shared = shared.clone();
-        let conn_pipe = SafeHandle(pipe);
-        std::thread::spawn(move || {
-            let pipe = conn_pipe.get();
-            handle_connection(pipe, &conn_shared);
-            unsafe {
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
+        // A continuously held instance closes the between-clients name-squatting gap.
+        let next = match security::create_listener(&name, false) {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                eprintln!("IPC next listener refused: {error}");
+                return;
             }
+        };
+        let conn_pipe = std::mem::replace(&mut listener, next);
+        let conn_shared = shared.clone();
+        std::thread::spawn(move || {
+            let pipe = conn_pipe.as_raw_handle();
+            handle_connection(pipe, &conn_shared);
+            unsafe { DisconnectNamedPipe(pipe); }
+            // OwnedHandle closes the connection, including on unwind.
         });
     }
 }
@@ -544,7 +546,7 @@ impl IpcClient {
                 0,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 std::ptr::null_mut(),
             )
         };
@@ -654,7 +656,7 @@ impl IpcClient {
         self.request_ok(if on { "UNIFY on" } else { "UNIFY off" })
     }
 
-    /// Ask the service to stop itself, without needing elevation on the client side.
+    /// Ask the service to stop itself; controller authorization requires elevation.
     pub fn stop_service(&self) -> io::Result<()> {
         self.request_ok("STOP")
     }

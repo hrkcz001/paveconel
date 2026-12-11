@@ -1,5 +1,5 @@
 //! Read-only user-session companion. Deliberately excludes the hardware/service owner.
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod icons;
 #[path = "view_ipc.rs"]

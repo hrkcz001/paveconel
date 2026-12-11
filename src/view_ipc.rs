@@ -33,7 +33,7 @@ impl IpcClient {
         let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
         // No WaitNamedPipe, retries, or service-start fallback. Opening a busy/missing
         // local pipe fails immediately. Identification prevents server impersonation.
-        let handle = unsafe { CreateFileW(name.as_ptr(), 0xC000_0000, 0, std::ptr::null(),
+        let handle = unsafe { CreateFileW(name.as_ptr(), 0x0010_0003, 0, std::ptr::null(),
             OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             std::ptr::null_mut()) };
         if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn full_outgoing_pipe_times_out_without_unbounded_write_or_drop() {
         use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
-        let (client, server) = pipe_pair();
+        let (client, server) = pipe_pair_with_state_access(true);
         let handle = client.handle.lock().unwrap().as_ref().unwrap().as_raw_handle();
         let nowait = PIPE_NOWAIT;
         assert_ne!(unsafe { SetNamedPipeHandleState(handle, &nowait, std::ptr::null(), std::ptr::null()) }, 0);
@@ -345,6 +345,10 @@ mod tests {
     }
 
     fn pipe_pair() -> (IpcClient, OwnedHandle) {
+        pipe_pair_with_state_access(false)
+    }
+
+    fn pipe_pair_with_state_access(state_access: bool) -> (IpcClient, OwnedHandle) {
         // Never use connect(): all tests address only their own unique local pipe.
         let name = format!(r"\\.\pipe\paveconel.view-test.{}.{}", std::process::id(), NEXT_PIPE.fetch_add(1, Ordering::Relaxed));
         assert_ne!(name, r"\\.\pipe\paveconel");
@@ -353,7 +357,17 @@ mod tests {
             PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, std::ptr::null()) };
         assert_ne!(server, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
         let server = unsafe { OwnedHandle::from_raw_handle(server) };
-        let client = IpcClient::connect_pipe(&name, Duration::from_millis(100)).unwrap();
+        let client = if state_access {
+            // Only this isolated fill fixture needs FILE_WRITE_ATTRIBUTES to toggle
+            // PIPE_NOWAIT. Production opens with data/synchronize rights alone.
+            let handle = unsafe { CreateFileW(wide_name.as_ptr(), 0x0010_0103, 0,
+                std::ptr::null(), OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut()) };
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            IpcClient { handle: Mutex::new(Some(unsafe { OwnedHandle::from_raw_handle(handle) })),
+                timeout: Duration::from_millis(100) }
+        } else { IpcClient::connect_pipe(&name, Duration::from_millis(100)).unwrap() };
         assert!(unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) != 0 }
             || unsafe { GetLastError() == 535 }, "{}", io::Error::last_os_error());
         (client, server)

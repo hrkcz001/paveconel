@@ -1,8 +1,7 @@
-//! Compile `paveconel.rc` so the executable carries the application icon.
+//! Embed the Common Controls v6 dependency and compile the application icon.
 //!
-//! Uses the SDK's `rc.exe` directly instead of pulling in a build-dependency: builds here go
-//! through `build.bat`, which has already run `vcvars64.bat`, so `rc.exe` is on PATH. If it
-//! is not (a bare `cargo build`), the build still succeeds - just without the icon resource.
+//! The manifest is linked independently of the optional SDK icon compiler: native
+//! subclass APIs require v6 even when a bare Cargo build cannot find `rc.exe`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,6 +9,15 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/paveconel.ico");
     println!("cargo:rerun-if-changed=paveconel.rc");
+    println!("cargo:rerun-if-changed=assets/paveconel.manifest");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("assets/paveconel.manifest");
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
 
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;
