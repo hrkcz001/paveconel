@@ -7,11 +7,20 @@
 
 poll_interval_ms = 1000
 
+[control]
+# Startup mode. The full client's Save settings action persists the active mode.
+# Native auto is unreliable on the target board; curve is the default.
+mode = "curve"
+
 [fan]
 # true = drive BOTH fans from the hotter of the two sensors instead of giving each
 # fan its own curve on its own sensor. On by default to cool the whole region.
 # Set false for independent CPU/GPU curves.
 unify = true
+# Maximum decrease in percentage points per second. 0 makes reductions immediate.
+# Set e.g. 10 to reduce an 80% request to 30% over five seconds.
+# Cooling demand increases and emergency cooling remain immediate.
+ramp_down_percent_per_second = 0.0
 
 [fan.cpu]
 # ~25% at 60 C, ~52% at 70 C, 100% at 80 C

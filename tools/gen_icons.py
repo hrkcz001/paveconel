@@ -1,103 +1,125 @@
-"""Pre-render the tray-state emoji to raw RGBA for `src/icons.rs`.
+"""Generate original tray symbols and an amber angular hex-fan app icon.
 
-The tray icon is repainted from these buffers at runtime (see `src/icons.rs`), so the
-emoji are rasterised here, once, with Segoe UI Emoji in colour rather than at run time.
-
-Run:  python tools/gen_icons.py
-Writes: assets/icon_cold.rgba, assets/icon_warm.rgba, assets/icon_hot.rgba
-        artifacts/icon_preview.png (4x montage for eyeballing)
+Run: python tools/gen_icons.py
+Writes raw 32x32 tray and 256x256 app RGBA plus the multi-size ICO to assets/;
+review montages are written only to the ignored artifacts/ directory.
 """
 
+import math
 import os
 from PIL import Image, ImageDraw, ImageFont
 
 SIZE = 32
-FONT = "C:/Windows/Fonts/seguiemj.ttf"
 
-# state -> (emoji, label).  VS16 (U+FE0F) forces the colour presentation on the snowflake.
-STATES = [
-    ("cold", "\u2744\uFE0F", "snowflake"),
-    ("warm", "\U0001F4A8", "steam"),
-    ("hot", "\U0001F525", "fire"),
-]
+# Runtime Band order is fixed: Cold / Warm / Hot.
+STATES = ("cold", "warm", "hot")
+
+BODY = (56, 44, 23, 255)       # Softer amber-brown tile
+AMBER = (230, 196, 101, 255)   # Muted gold fan, not bright yellow
+OUTLINE = (12, 10, 6, 255)     # Deep outline separates each blade
+FONT = "C:/Windows/Fonts/seguiemj.ttf"
+GLYPHS = {"cold": "\u2744\uFE0F", "warm": "\U0001F4A8", "hot": "\U0001F525"}
+TRANSPARENT = (0, 0, 0, 0)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
 ARTIFACTS = os.path.join(ROOT, "artifacts")
 
 
-def render(glyph):
-    """Rasterise one emoji, then fit the *drawn* pixels into the tile.
-
-    Neither `textbbox` nor `anchor` can be trusted for a COLR colour glyph: `anchor="mm"`
-    centred the snowflake so far left that it was drawn past the canvas edge and clipped.
-    So: draw large, well inside a roomy canvas with no anchor, then crop to the actual
-    non-transparent pixels and scale that to the tile.
-    """
+def render(state, size=SIZE):
+    """Preserve the original snowflake, steam and flame artwork byte-for-byte."""
     canvas = SIZE * 16
-    img = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    image = Image.new("RGBA", (canvas, canvas), TRANSPARENT)
+    draw = ImageDraw.Draw(image)
     font = ImageFont.truetype(FONT, SIZE * 4)
     origin = canvas // 4
     try:
-        draw.text((origin, origin), glyph, font=font, embedded_color=True)
+        draw.text((origin, origin), GLYPHS[state], font=font, embedded_color=True)
     except TypeError:
-        draw.text((origin, origin), glyph, font=font)
-
-    bbox = img.getbbox()
+        draw.text((origin, origin), GLYPHS[state], font=font)
+    bbox = image.getbbox()
     if bbox:
-        img = img.crop(bbox)
-
-    w, h = img.size
-    scale = SIZE / max(w, h)
-    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
-    img = img.resize((nw, nh), Image.LANCZOS)
-
-    tile = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    tile.paste(img, ((SIZE - nw) // 2, (SIZE - nh) // 2), img)
-    return tile
+        image = image.crop(bbox)
+    width, height = image.size
+    scale = SIZE / max(width, height)
+    width, height = max(1, round(width * scale)), max(1, round(height * scale))
+    image = image.resize((width, height), Image.Resampling.LANCZOS)
+    tile = Image.new("RGBA", (SIZE, SIZE), TRANSPARENT)
+    tile.paste(image, ((SIZE - width) // 2, (SIZE - height) // 2), image)
+    return tile if size == SIZE else tile.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def render_app_icon(size=256):
-    """The application icon: a flat tile with a three-blade fan.
-
-    Deliberately in the Windows flat/system idiom rather than an emoji, so the window and
-    taskbar entry are recognisable next to other apps. Three bold blades and no housing:
-    a ring and finer blades disappear into mush at the 16-32 px the shell actually draws.
-    """
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    """Render an outlined, three-blade hex fan on the amber-brown tile."""
+    oversample = 4
+    scale = size * oversample
+    image = Image.new("RGBA", (scale, scale), TRANSPARENT)
+    draw = ImageDraw.Draw(image)
     draw.rounded_rectangle(
-        [0, 0, size - 1, size - 1], radius=int(size * 0.22), fill=(38, 92, 140, 255)
+        [0, 0, scale - 1, scale - 1], radius=int(scale * 0.22), fill=BODY
     )
+    center = scale / 2
+    points = (
+        (0, -0.14), (0.11, -0.075), (0.11, 0.035),
+        (0, 0.14), (-0.11, 0.035), (-0.11, -0.075),
+    )
+    stroke = max(0.85, size * 0.018) * oversample
+    for angle in (0, 120, 240):
+        radians = math.radians(angle)
+        cosine, sine = math.cos(radians), math.sin(radians)
+        blade = []
+        for x, y in points:
+            x, y = x * size, (y - 0.3) * size
+            blade.append((
+                center + (x * cosine - y * sine) * oversample,
+                center + (x * sine + y * cosine) * oversample,
+            ))
+        draw.polygon(blade, fill=AMBER, outline=OUTLINE, width=round(stroke))
 
-    c = size / 2
-    ink = (236, 243, 249, 255)
+    def hexagon(radius):
+        return [
+            (center + math.cos(math.radians(angle)) * radius * size * oversample,
+             center + math.sin(math.radians(angle)) * radius * size * oversample)
+            for angle in (-90, -30, 30, 90, 150, 210)
+        ]
 
-    # One bold blade, then the same canvas rotated a third of a turn at a time.
-    blade = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    rx, ry = size * 0.16, size * 0.28
-    bcy = c - size * 0.235
-    ImageDraw.Draw(blade).ellipse([c - rx, bcy - ry, c + rx, bcy + ry], fill=ink)
-    for angle in (30, 150, 270):
-        img.alpha_composite(blade.rotate(angle, resample=Image.BICUBIC, center=(c, c)))
+    draw.polygon(hexagon(0.09), fill=OUTLINE)
+    draw.polygon(hexagon(0.052), fill=AMBER)
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
-    hub = size * 0.115
-    draw.ellipse([c - hub, c - hub, c + hub, c + hub], fill=ink)
-    return img
+
+def render_size_preview():
+    """Native 1x plus nearest-neighbor 3x on dark and light shell surfaces."""
+    image = Image.new("RGB", (720, 800), BODY[:3])
+    draw = ImageDraw.Draw(image)
+    draw.text((12, 10), "PAVECONEL / ORIGINAL SYMBOLS / ANGULAR HEX FAN",
+              fill=AMBER[:3])
+    for row, size in enumerate((16, 16, 24, 24, 32, 32)):
+        top = 32 + row * 128
+        dark = row % 2 == 0
+        background = BODY[:3] if dark else (228, 219, 198)
+        ink = AMBER[:3] if dark else BODY[:3]
+        draw.rectangle((0, top, 719, top + 127), fill=background)
+        for col, name in enumerate(("app", "cold", "warm", "hot")):
+            draw.text((col * 180 + 12, top + 8), f"{name.upper()} / {size} PX", fill=ink)
+            icon = render_app_icon(size) if name == "app" else render(name, size)
+            for scale, left in ((1, 12), (3, 64)):
+                scaled = icon.resize((size * scale, size * scale), Image.Resampling.NEAREST)
+                image.paste(scaled, (col * 180 + left, top + 78 - size * scale // 2), scaled)
+    return image
 
 
 def main():
     os.makedirs(ASSETS, exist_ok=True)
     os.makedirs(ARTIFACTS, exist_ok=True)
     tiles = []
-    for name, glyph, label in STATES:
-        img = render(glyph)
+    for name in STATES:
+        img = render(name)
         raw = img.tobytes()  # RGBA, row-major, top-down
         path = os.path.join(ASSETS, f"icon_{name}.rgba")
         with open(path, "wb") as fh:
             fh.write(raw)
-        print(f"{name:5} {label:10} -> {path}  {len(raw)} bytes")
+        print(f"{name:5} original   -> {path}  {len(raw)} bytes")
         tiles.append((name, img))
 
     # 4x montage on a checkerboard so transparency and colour are both visible.
@@ -119,25 +141,26 @@ def main():
     prev.save(out)
     print("preview ->", out)
 
-    # Application icon: raw RGBA for the live window, and a multi-size .ico embedded in
-    # the executable as its resource.
+    # Keep the high-resolution source for the live panel; embed the multi-size .ico for shell use.
     app = render_app_icon()
-    app_32 = app.resize((SIZE, SIZE), Image.LANCZOS)
     app_path = os.path.join(ASSETS, "app.rgba")
     with open(app_path, "wb") as fh:
-        fh.write(app_32.tobytes())
-    print(f"app   fan-tile   -> {app_path}  {SIZE * SIZE * 4} bytes")
+        fh.write(app.tobytes())
+    print(f"app   fan-tile   -> {app_path}  {256 * 256 * 4} bytes")
 
     ico_path = os.path.join(ASSETS, "paveconel.ico")
+    ico_sizes = [(n, n) for n in (16, 24, 32, 48, 64, 128, 256)]
     app.save(
         ico_path,
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+        sizes=ico_sizes,
+        append_images=[render_app_icon(w) for w, _ in ico_sizes[:-1]],
     )
     print("app   icon       ->", ico_path)
 
-    app.resize((256, 256), Image.LANCZOS).save(
-        os.path.join(ARTIFACTS, "app_icon_preview.png")
-    )
+    app.save(os.path.join(ARTIFACTS, "app_icon_preview.png"))
+    size_preview = os.path.join(ARTIFACTS, "icon_sizes_preview.png")
+    render_size_preview().save(size_preview)
+    print("shell-size preview ->", size_preview)
 
 
 if __name__ == "__main__":

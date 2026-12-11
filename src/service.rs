@@ -50,6 +50,41 @@ fn mark_fault() {
     FAULT.store(true, Ordering::SeqCst);
 }
 
+fn record_diagnostic(path: &std::path::Path, phase: &str, detail: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis();
+    let detail = detail.replace('\r', "\\r").replace('\n', "\\n");
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{time} pid={} {phase}: {detail}", std::process::id())?;
+    file.sync_all()
+}
+
+fn diagnostic(phase: &str, detail: &str) {
+    eprintln!("paveconel service: {phase}: {detail}");
+    if let Err(e) = record_diagnostic(&exe_dir().join("paveconel-service.log"), phase, detail) {
+        eprintln!("paveconel service: diagnostic journal unavailable: {e}");
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn service_failure_detail_survives_process_exit_in_append_only_journal() {
+        let path = std::env::temp_dir().join(format!("paveconel-service-journal-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        record_diagnostic(&path, "backend_opened", "winring0").unwrap();
+        record_diagnostic(&path, "control_fault", "read: awaiting data\nno retry").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text.lines().count(), 2, "startup and exact failure must be durable, one record per event: {text:?}");
+        assert!(text.contains("backend_opened: winring0"));
+        assert!(text.contains("control_fault: read: awaiting data\\nno retry"));
+        assert!(text.contains(&format!("pid={}", std::process::id())));
+    }
+}
+
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static CONFIG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -105,9 +140,11 @@ unsafe extern "system" fn ctrl_handler(
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+    diagnostic("starting", env!("CARGO_PKG_VERSION"));
     let name = wide(SERVICE_NAME);
     let h = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(ctrl_handler), std::ptr::null());
     if h.is_null() {
+        diagnostic("handler_fault", &std::io::Error::last_os_error().to_string());
         return;
     }
     STATUS_HANDLE.store(h as usize, Ordering::SeqCst);
@@ -119,16 +156,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         .clone()
         .unwrap_or_else(|| exe_dir().join("paveconel.toml"));
     let cfg = crate::config::load(&cfg_path);
-    let shared = Arc::new(Shared::new(
-        cfg.cpu.function.clone(),
-        cfg.gpu.function.clone(),
-        cfg.unify_fans,
-    ));
+    diagnostic("config_loaded", &format!("{}; {cfg:?}", cfg_path.display()));
+    let shared = Arc::new(Shared::from_config(&cfg, cfg_path));
 
     // A partial EC transaction must not be retried by SCM recovery. Fail closed if the
     // existing recovery configuration cannot be cleared, before any hardware access.
     if let Err(e) = disable_recovery() {
-        eprintln!("paveconel service: cannot disable automatic recovery: {e}");
+        diagnostic("recovery_config_fault", &e.to_string());
         mark_fault();
         set_status(SERVICE_STOPPED, 0);
         return;
@@ -136,12 +170,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let io = match crate::ec::open(&cfg.ec_driver) {
         Ok(io) => io,
         Err(e) => {
-            eprintln!("paveconel service: cannot open EC backend: {e}");
+            diagnostic("backend_open_fault", &e.to_string());
             mark_fault();
             set_status(SERVICE_STOPPED, 0);
             return;
         }
     };
+
+    diagnostic("backend_opened", &cfg.ec_driver);
 
     // Named-pipe server for the tray and CLI clients (own thread; only needs Arc<Shared>).
     let srv_stop = Arc::new(AtomicBool::new(false));
@@ -168,8 +204,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     // requested and applies the exit policy on the way out.
     let result = crate::control::run(io.as_ref(), &cfg, &shared, false);
     if let Err(e) = &result {
-        eprintln!("paveconel service: control loop failed: {e}");
+        diagnostic("control_fault", &e.to_string());
         mark_fault();
+    } else {
+        diagnostic("control_stopped", "normal shutdown; exit policy completed");
     }
 
     srv_stop.store(true, Ordering::SeqCst);

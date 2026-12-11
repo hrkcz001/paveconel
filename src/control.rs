@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, Config, ExitPolicy};
 use crate::ec::{Ec, IoBackend};
@@ -131,12 +131,14 @@ pub fn enter_auto(ec: &Ec) -> io::Result<()> {
 /// Without `unify` each fan follows its own curve on its own sensor: the CPU
 /// fan tracks `0x5A`, the GPU fan `0xB7`. With `unify` both are driven from the hotter of
 /// the two through the CPU curve (the default), cooling the whole region as one unit.
+#[allow(dead_code)] // Stateless compatibility entry point; run owns the decay history.
 pub fn step(ec: &Ec, cfg: &Config, t: &Telemetry, unify: bool) -> io::Result<(f64, f64)> {
+    write_duties(ec, t, target_duties(cfg, t, unify))
+}
+
+fn target_duties(cfg: &Config, t: &Telemetry, unify: bool) -> (f64, f64) {
     if !t.plausible() {
-        enter_manual(ec)?;
-        ec.write(XSS1, FAN_MAX_DUTY)?;
-        ec.write(XSS2, FAN_MAX_DUTY)?;
-        return Ok((100.0, 100.0));
+        return (100.0, 100.0);
     }
     let cpu_t = t.cpu_temp as f64;
     // 0xB7 reads 0 while the dGPU sleeps in P8; fall back to the CPU sensor then.
@@ -160,6 +162,12 @@ pub fn step(ec: &Ec, cfg: &Config, t: &Telemetry, unify: bool) -> io::Result<(f6
         gpu_duty = 100.0;
     }
 
+    (cpu_duty, gpu_duty)
+}
+
+fn write_duties(ec: &Ec, t: &Telemetry, duties: (f64, f64)) -> io::Result<(f64, f64)> {
+    if !t.plausible() { enter_manual(ec)?; }
+    let (cpu_duty, gpu_duty) = duties;
     ec.write(XSS1, cpu_duty.round().clamp(0.0, 100.0) as u8)?;
     ec.write(XSS2, gpu_duty.round().clamp(0.0, 100.0) as u8)?;
 
@@ -173,13 +181,54 @@ pub fn step(ec: &Ec, cfg: &Config, t: &Telemetry, unify: bool) -> io::Result<(f6
     Ok((cpu_duty, gpu_duty))
 }
 
+#[derive(Default)]
+struct RampDown {
+    history: Option<((f64, f64), Instant)>,
+}
+
+impl RampDown {
+    fn unify(&mut self) {
+        if let Some((previous, _)) = self.history.as_mut() {
+            // Joining channels must not drop the higher fan's outstanding request.
+            let higher = previous.0.max(previous.1);
+            *previous = (higher, higher);
+        }
+    }
+
+    fn apply(&mut self, targets: (f64, f64), now: Instant, rate_pps: f64) -> (f64, f64) {
+        let output = if rate_pps.is_finite() && rate_pps > 0.0 {
+            match self.history {
+                Some((previous, at)) => {
+                    let reduction = rate_pps * now.saturating_duration_since(at).as_secs_f64();
+                    let channel = |target: f64, previous: f64| {
+                        if previous <= target {
+                            target
+                        } else {
+                            (previous - reduction).max(target)
+                        }
+                    };
+                    (channel(targets.0, previous.0), channel(targets.1, previous.1))
+                }
+                // Readback is EC-smoothed and may under-report a latched request.
+                // Seed at maximum, not that unsafe floor, on initial curve entry.
+                None => (100.0, 100.0),
+            }
+        } else { targets };
+        self.history = Some((output, now));
+        output
+    }
+}
+
 /// The control loop. Runs until `shared` is asked to shut down, honouring `shared.mode`:
 /// in [`Mode::Curve`] it drives the fans from the curve, in [`Mode::Auto`] it hands
 /// control back to the EC. Applies the configured exit policy only on healthy transport.
 pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> io::Result<()> {
     let ec = Ec::new(io);
     let guard = ExitGuard::new(&ec, cfg.exit_policy);
-    let mut driving = false;
+    // Neither mode is established until its recipe succeeds in this session.
+    let mut applied_mode = None;
+    let mut ramp = RampDown::default();
+    let mut sample_missing = false;
 
     if verbose {
         println!(
@@ -188,9 +237,17 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
         );
     }
 
-    while !shared.is_shutting_down() {
+    'control: while !shared.is_shutting_down() {
+        let settings = shared.runtime_settings();
         let mut t = match Telemetry::sample(&ec) {
             Ok(t) => t,
+            Err(e) if crate::ec::is_missing_read_response(&e) => {
+                shared.set_error(format!("EC sample unavailable; holding last fan request; retry next cycle: {e}"));
+                if verbose { eprintln!("{}", shared.error()); }
+                sample_missing = true;
+                std::thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
+                continue;
+            }
             Err(e) => {
                 shared.set_error(format!("EC transport fault; stopped without further writes: {e}"));
                 eprintln!("{}", shared.error());
@@ -200,29 +257,58 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
 
         // Register writes are deliberately unavailable, even if posted internally.
         if let Some(req) = shared.take_reg_request() {
-            let rb = if req.write.is_none() { ec.read(req.reg).ok() } else { None };
+            let rb = if req.write.is_none() {
+                match ec.read(req.reg) {
+                    Ok(value) => Some(value),
+                    Err(e) if crate::ec::is_missing_read_response(&e) => {
+                        shared.set_reg_response((req.reg, req.write, None));
+                        shared.set_error(format!("EC diagnostic sample unavailable; holding last fan request; retry next cycle: {e}"));
+                        if verbose { eprintln!("{}", shared.error()); }
+                        sample_missing = true;
+                        std::thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
+                        continue 'control;
+                    }
+                    Err(e) => {
+                        shared.set_reg_response((req.reg, req.write, None));
+                        shared.set_error(format!("EC diagnostic read fault; stopped without further writes: {e}"));
+                        break;
+                    }
+                }
+            } else { None };
             shared.set_reg_response((req.reg, req.write, rb));
-            if ec.is_faulted() { break; }
         }
 
         // Pick up live curve edits from the UI.
         let mut cfg_now = cfg.clone();
-        cfg_now.cpu.function = shared.curve_cpu();
-        cfg_now.gpu.function = shared.curve_gpu();
+        cfg_now.cpu.function = settings.curve_cpu;
+        cfg_now.gpu.function = settings.curve_gpu;
 
-        // Bad telemetry must not select EC auto or reduce cooling. The same checked
-        // step forces manual + maximum, even if a client requested auto.
-        let mode = if t.plausible() { shared.mode() } else {
+        // Safety overrides mode selection as well as curve output: an auto request
+        // must not bypass the critical/alarm cooling floor.
+        let hottest = f64::from(t.cpu_temp.max(t.gpu_temp));
+        let mode = if !t.plausible() {
             shared.set_error("implausible EC telemetry; forcing maximum fans");
             Mode::Curve
-        };
+        } else if hottest >= cfg_now.safety.critical_temp || hottest >= cfg_now.safety.max_safe_temp {
+            Mode::Curve
+        } else { settings.mode };
+        let now = Instant::now();
+        if sample_missing {
+            // Preserve the last output, but do not credit unavailable time toward a
+            // ramp-down reduction when a complete fresh sample finally arrives.
+            if let Some((_, at)) = ramp.history.as_mut() { *at = now; }
+            sample_missing = false;
+        }
         match mode {
             Mode::Curve => {
-                if !driving {
+                if applied_mode != Some(Mode::Curve) {
                     if let Err(e) = enter_manual(&ec) { shared.set_error(e.to_string()); break; }
-                    driving = true;
+                    applied_mode = Some(Mode::Curve);
                 }
-                let (cpu_duty, gpu_duty) = match step(&ec, &cfg_now, &t, shared.unify()) {
+                let targets = target_duties(&cfg_now, &t, settings.unify);
+                if settings.unify { ramp.unify(); }
+                let duties = ramp.apply(targets, now, settings.ramp_down_percent_per_second);
+                let (cpu_duty, gpu_duty) = match write_duties(&ec, &t, duties) {
                     Ok(d) => d,
                     Err(e) => { shared.set_error(e.to_string()); break; }
                 };
@@ -237,9 +323,12 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
                 }
             }
             Mode::Auto => {
-                if driving {
+                // Firmware owns the duty in auto; no earlier curve output or elapsed
+                // auto time may be reused on the next manual entry.
+                ramp = RampDown::default();
+                if applied_mode != Some(Mode::Auto) {
                     if let Err(e) = enter_auto(&ec) { shared.set_error(e.to_string()); break; }
-                    driving = false;
+                    applied_mode = Some(Mode::Auto);
                     if verbose {
                         println!("paveconel: control handed back to the EC (auto).");
                     }
@@ -250,6 +339,7 @@ pub fn run(io: &dyn IoBackend, cfg: &Config, shared: &Shared, verbose: bool) -> 
         // Published after the step so clients see this tick's setpoint alongside the (older)
         // EC readback, instead of a duty value one tick behind.
         shared.set_telemetry(t);
+        if t.plausible() { shared.set_error(""); }
 
         std::thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
     }

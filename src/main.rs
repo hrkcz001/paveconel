@@ -25,7 +25,14 @@ mod ipc;
 mod regs;
 mod service;
 mod state;
+mod startup;
 mod ui;
+
+#[cfg(test)]
+mod ui_settings_tests;
+
+// The standalone view binary sets this to true and excludes all hardware modules.
+const READ_ONLY: bool = false;
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -193,7 +200,6 @@ fn uninstall_service() -> ! {
     exit(if ok { 0 } else { 1 })
 }
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Name of the WinRing0 kernel service. The driver creates `\\.\WinRing0_1_2_0`, which is
 /// what [`crate::ec`] opens, so this name has to match.
@@ -295,39 +301,14 @@ fn uninstall_driver() {
 }
 
 fn install_tray() -> ! {
-    let exe = current_exe();
-    let ok = run_checked(
-        "reg",
-        &[
-            "add".into(),
-            RUN_KEY.into(),
-            "/v".into(),
-            "paveconel".into(),
-            "/t".into(),
-            "REG_SZ".into(),
-            "/d".into(),
-            format!("\"{exe}\" --hidden"),
-            "/f".into(),
-        ],
-    );
-    if ok {
-        println!("tray client will start at logon (HKCU ...\\Run\\paveconel)");
-    }
-    exit(if ok { 0 } else { 1 })
+    checked(startup::set_enabled(true));
+    println!("tray client will start at logon (HKCU ...\\Run\\paveconel)");
+    exit(0)
 }
 
 fn uninstall_tray() -> ! {
-    let ok = run_checked(
-        "reg",
-        &[
-            "delete".into(),
-            RUN_KEY.into(),
-            "/v".into(),
-            "paveconel".into(),
-            "/f".into(),
-        ],
-    );
-    exit(if ok { 0 } else { 1 })
+    checked(startup::set_enabled(false));
+    exit(0)
 }
 
 /// Point stdout/stderr at the parent console, but only when they are not already wired up.
@@ -403,7 +384,7 @@ fn main() {
                         println!("  duty set : cpu {}%  gpu {}%", s.cpu_set, s.gpu_set);
                         println!("  duty EC  : cpu {}%  gpu {}%", s.cpu_duty, s.gpu_duty);
                         println!("  rpm      : cpu {}  gpu {}", s.cpu_rpm, s.gpu_rpm);
-                        println!("  mode     : {}", if s.mode == 1 { "curve" } else { "EC auto" });
+                        println!("  requested mode: {} (effective mode unavailable)", if s.mode == 1 { "curve" } else { "EC auto" });
                         println!("  fans     : {}", if s.unify { "unified" } else { "independent" });
                         println!("  curve    : {}", s.curve);
                         exit(0);
@@ -426,7 +407,8 @@ fn main() {
         _ => usage(),
     }
 
-    let cfg = config::load(&config_path(&args, 1));
+    let cfg_path = config_path(&args, 1);
+    let cfg = config::load(&cfg_path);
     let io = open_backend(&cfg.ec_driver);
     let ec = Ec::new(io.as_ref());
 
@@ -475,11 +457,7 @@ fn main() {
             }
         }
         "monitor" => {
-            let shared = Arc::new(state::Shared::new(
-                cfg.cpu.function.clone(),
-                cfg.gpu.function.clone(),
-                cfg.unify_fans,
-            ));
+            let shared = Arc::new(state::Shared::from_config(&cfg, cfg_path));
             {
                 let s = shared.clone();
                 if ctrlc::set_handler(move || s.request_shutdown()).is_err() {

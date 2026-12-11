@@ -13,8 +13,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
-/// Side length of the pre-rendered emoji, in pixels.
+/// Side length of the pre-rendered tray symbols, in pixels.
 pub const SIZE: i32 = 32;
+/// Multi-resolution application/taskbar icon resource size.
+pub const APP_ICON_SIZE: i32 = 256;
 
 const COLD: &[u8] = include_bytes!("../assets/icon_cold.rgba");
 const WARM: &[u8] = include_bytes!("../assets/icon_warm.rgba");
@@ -62,18 +64,87 @@ unsafe impl Sync for AppIcon {}
 
 static APP_ICON: OnceLock<AppIcon> = OnceLock::new();
 
-/// The flat fan tile used for the window and the taskbar entry.
+/// High-resolution fan artwork used inside the control panel.
 pub fn app_icon() -> HICON {
-    APP_ICON.get_or_init(|| AppIcon(hicon_from_rgba(APP))).0
+    APP_ICON.get_or_init(|| AppIcon(hicon_from_rgba(APP, APP_ICON_SIZE))).0
+}
+
+/// Load the multi-resolution application icon at the size needed by window chrome.
+fn load_shell_icon(size: i32) -> HICON {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
+    unsafe {
+        LoadImageW(GetModuleHandleW(std::ptr::null()), 1usize as *const u16,
+            IMAGE_ICON, size, size, LR_DEFAULTCOLOR) as HICON
+    }
+}
+
+struct ShellIcons { small: HICON, large: HICON }
+unsafe impl Send for ShellIcons {}
+unsafe impl Sync for ShellIcons {}
+static SHELL_ICONS: OnceLock<ShellIcons> = OnceLock::new();
+
+/// Use the multi-resolution executable resource rather than scaling the 32px panel image.
+pub fn taskbar_icon(large: bool) -> HICON {
+    let icons = SHELL_ICONS.get_or_init(|| ShellIcons {
+        small: load_shell_icon(SIZE),
+        large: load_shell_icon(APP_ICON_SIZE),
+    });
+    if large { icons.large } else { icons.small }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetIconInfo;
+
+    unsafe fn icon_dimensions(icon: HICON) -> (i32, i32) {
+        let mut info: ICONINFO = std::mem::zeroed();
+        assert_ne!(GetIconInfo(icon, &mut info), 0);
+        let mut bitmap: BITMAP = std::mem::zeroed();
+        let result = GetObjectW(info.hbmColor, std::mem::size_of::<BITMAP>() as i32,
+            &mut bitmap as *mut _ as *mut _);
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        assert_ne!(result, 0);
+        (bitmap.bmWidth, bitmap.bmHeight)
+    }
+
+    #[test]
+    fn control_panel_uses_the_full_resolution_fan_source() {
+        unsafe { assert_eq!(icon_dimensions(app_icon()), (APP_ICON_SIZE, APP_ICON_SIZE)); }
+    }
+
+    #[test]
+    fn taskbar_uses_the_full_resolution_application_icon() {
+        unsafe { assert_eq!(icon_dimensions(taskbar_icon(true)), (256, 256),
+            "The taskbar must not upscale the 32px tray-sized application bitmap"); }
+    }
+
+    #[test]
+    fn window_chrome_loads_both_shell_icon_sizes_from_the_ico_resource() {
+        unsafe {
+            assert_eq!(icon_dimensions(taskbar_icon(true)), (APP_ICON_SIZE, APP_ICON_SIZE));
+            assert_eq!(icon_dimensions(taskbar_icon(false)), (SIZE, SIZE));
+        }
+    }
+
+    #[test]
+    fn restored_tray_symbols_keep_their_original_32px_bitmaps() {
+        for band in [Band::Cold, Band::Warm, Band::Hot] {
+            unsafe { assert_eq!(icon_dimensions(icon(band)), (32, 32)); }
+        }
+    }
 }
 
 /// The `HICON` for `band`, creating all three on first call.
 pub fn icon(band: Band) -> HICON {
     let set = ICONS.get_or_init(|| {
         Icons([
-            hicon_from_rgba(COLD),
-            hicon_from_rgba(WARM),
-            hicon_from_rgba(HOT),
+            hicon_from_rgba(COLD, SIZE),
+            hicon_from_rgba(WARM, SIZE),
+            hicon_from_rgba(HOT, SIZE),
         ])
     });
     set.0[band as usize]
@@ -91,21 +162,21 @@ pub fn destroy() {
     }
 }
 
-/// Build a 32-bit `HICON` from a top-down RGBA buffer.
+/// Build a 32-bit `HICON` from a top-down RGBA buffer of the given square size.
 ///
 /// The colour bitmap is a top-down 32bpp DIB (negative height) so the rows need no flipping,
 /// and its alpha channel carries the transparency. The icon still needs a mask bitmap; a
 /// zeroed 1bpp mask plus a real alpha channel is the combination the shell renders correctly.
-fn hicon_from_rgba(rgba: &[u8]) -> HICON {
-    let expected = (SIZE * SIZE * 4) as usize;
+fn hicon_from_rgba(rgba: &[u8], size: i32) -> HICON {
+    let expected = (size * size * 4) as usize;
     if rgba.len() != expected {
         return std::ptr::null_mut();
     }
     unsafe {
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader.biSize = std::mem::size_of_val(&bi.bmiHeader) as u32;
-        bi.bmiHeader.biWidth = SIZE;
-        bi.bmiHeader.biHeight = -SIZE; // top-down
+        bi.bmiHeader.biWidth = size;
+        bi.bmiHeader.biHeight = -size; // top-down
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB as u32;
@@ -127,7 +198,7 @@ fn hicon_from_rgba(rgba: &[u8]) -> HICON {
 
         // Source is RGBA; a 32bpp DIB is BGRA.
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, expected);
-        for px in 0..(SIZE * SIZE) as usize {
+        for px in 0..(size * size) as usize {
             let s = px * 4;
             dst[s] = rgba[s + 2];
             dst[s + 1] = rgba[s + 1];
@@ -135,9 +206,10 @@ fn hicon_from_rgba(rgba: &[u8]) -> HICON {
             dst[s + 3] = rgba[s + 3];
         }
 
-        // 1bpp mask, rows padded to a WORD: 4 bytes per row for a 32px icon.
-        let mask_bits = vec![0u8; (SIZE * 4) as usize];
-        let mask = CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
+        // 1bpp mask rows are padded to a 16-bit boundary.
+        let mask_row = ((size + 15) / 16 * 2) as usize;
+        let mask_bits = vec![0u8; mask_row * size as usize];
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
 
         let info = ICONINFO {
             fIcon: 1,

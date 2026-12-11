@@ -160,8 +160,9 @@ fn validate_read_length(returned: u32, input_len: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// One EC session. Any transport error latches it permanently: no retries or exit writes.
-/// A new session is NOT a recovery procedure for a partially sent command.
+/// One EC session. Driver errors and incomplete input/write phases latch permanently.
+/// A missing read reply is returned without inline replay; the next cycle may continue.
+/// This compatibility policy accepts the unresolved risk of a late, untagged reply.
 pub struct Ec<'a> {
     io: &'a dyn IoBackend,
     faulted: std::cell::Cell<bool>,
@@ -169,6 +170,42 @@ pub struct Ec<'a> {
 const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(test)]
 const POLL_LIMIT: usize = 8; // deterministic fake-backend timeout; no wall-clock sleeps
+
+#[derive(Debug)]
+struct HandshakeTimeout {
+    phase: String,
+    status: u8,
+    polls: u64,
+}
+impl std::fmt::Display for HandshakeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; status=0x{:02X}; polls={}", self.phase, self.status, self.polls)
+    }
+}
+impl std::error::Error for HandshakeTimeout {}
+
+#[derive(Debug)]
+struct MissingReadResponse {
+    register: u8,
+    timeout: io::Error,
+}
+impl std::fmt::Display for MissingReadResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "read register 0x{:02X}: {}", self.register, self.timeout)
+    }
+}
+impl std::error::Error for MissingReadResponse {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.timeout) }
+}
+
+/// Only our own elapsed OBF deadline can qualify, never a backend TimedOut error.
+pub fn is_missing_read_response(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<MissingReadResponse>())
+}
+
+fn with_io_phase<T>(phase: &str, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|error| io::Error::new(error.kind(), format!("{phase}: {error}")))
+}
 
 impl<'a> Ec<'a> {
     pub fn new(io: &'a dyn IoBackend) -> Self {
@@ -180,23 +217,22 @@ impl<'a> Ec<'a> {
         // Latch before touching hardware, including in the event of panic unwind.
         self.faulted.set(true);
         let result = f();
-        if result.is_ok() { self.faulted.set(false); }
+        if result.is_ok() || result.as_ref().is_err_and(|e| is_missing_read_response(e)) {
+            self.faulted.set(false);
+        }
         result
     }
     fn wait(&self, mask: u8, set: bool, phase: &str) -> io::Result<()> {
         #[cfg(not(test))]
         {
-            // Avoid millisecond sleeps inside the short multi-byte handshake. This is
-            // only a latency precaution, not coordination with Windows ACPI/firmware.
-            // A timeout still latches the transport; never retry it as recovery.
+            // Keep a tight poll while the command/address/response is in flight: do
+            // not voluntarily yield or sleep. This cannot prevent OS preemption and
+            // is only a latency precaution, not coordination with Windows ACPI/firmware.
+            // Scheduling is unchanged by the missing-read-response compatibility policy.
             let start = std::time::Instant::now();
-            let mut spins: u32 = 0;
             self.wait_with_policy(mask, set, phase,
                 || start.elapsed() >= WAIT_TIMEOUT,
-                || {
-                    spins = spins.wrapping_add(1);
-                    if spins % 1024 == 0 { std::thread::yield_now(); }
-                })
+                || {})
         }
         #[cfg(test)]
         {
@@ -207,10 +243,14 @@ impl<'a> Ec<'a> {
     }
     fn wait_with_policy(&self, mask: u8, set: bool, phase: &str,
         mut expired: impl FnMut() -> bool, mut pause: impl FnMut()) -> io::Result<()> {
+        let mut polls: u64 = 0;
         loop {
-            if (self.io.read_port(EC_CMD)? & mask != 0) == set { return Ok(()); }
+            let status = with_io_phase(phase, self.io.read_port(EC_CMD))?;
+            polls += 1;
+            if (status & mask != 0) == set { return Ok(()); }
             if expired() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, phase.to_string()));
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    HandshakeTimeout { phase: phase.to_owned(), status, polls }));
             }
             pause();
         }
@@ -218,24 +258,38 @@ impl<'a> Ec<'a> {
     pub fn read(&self, reg: u8) -> io::Result<u8> {
         self.transaction(|| {
             self.wait(EC_IBF, false, "read: before command")?;
-            self.io.write_port(EC_CMD, EC_READ)?;
+            with_io_phase("read: writing command", self.io.write_port(EC_CMD, EC_READ))?;
             self.wait(EC_IBF, false, "read: before address")?;
-            self.io.write_port(EC_DATA, reg)?;
+            with_io_phase("read: writing address", self.io.write_port(EC_DATA, reg))?;
             self.wait(EC_IBF, false, "read: after address")?;
-            self.wait(EC_OBF, true, "read: awaiting data")?;
-            self.io.read_port(EC_DATA)
+            // The user-approved compatibility exception is limited to our own response
+            // deadline after address acknowledgement, with neither buffer busy/full.
+            // It does not prove cancellation or exclude a late reply. Do not drain/replay.
+            self.wait(EC_OBF, true, "read: awaiting data").map_err(|error| {
+                let missing = error.get_ref().and_then(|cause| cause.downcast_ref::<HandshakeTimeout>())
+                    .is_some_and(|timeout| timeout.status & (EC_IBF | EC_OBF) == 0);
+                if missing {
+                    io::Error::new(io::ErrorKind::TimedOut, MissingReadResponse { register: reg, timeout: error })
+                } else { error }
+            })?;
+            with_io_phase("read: reading data", self.io.read_port(EC_DATA))
+        }).map_err(|error| {
+            if is_missing_read_response(&error) { error } else {
+                io::Error::new(error.kind(), format!("read register 0x{reg:02X}: {error}"))
+            }
         })
     }
     pub fn write(&self, reg: u8, val: u8) -> io::Result<()> {
         self.transaction(|| {
             self.wait(EC_IBF, false, "write: before command")?;
-            self.io.write_port(EC_CMD, EC_WRITE)?;
+            with_io_phase("write: writing command", self.io.write_port(EC_CMD, EC_WRITE))?;
             self.wait(EC_IBF, false, "write: before address")?;
-            self.io.write_port(EC_DATA, reg)?;
+            with_io_phase("write: writing address", self.io.write_port(EC_DATA, reg))?;
             self.wait(EC_IBF, false, "write: before value")?;
-            self.io.write_port(EC_DATA, val)?;
+            with_io_phase("write: writing value", self.io.write_port(EC_DATA, val))?;
             self.wait(EC_IBF, false, "write: completion")
-        })
+        }).map_err(|error| io::Error::new(error.kind(),
+            format!("write register 0x{reg:02X} value 0x{val:02X}: {error}")))
     }
     pub fn read_all(&self) -> io::Result<[u8; 256]> {
         let mut buf = [0; 256];

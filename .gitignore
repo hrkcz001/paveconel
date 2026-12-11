@@ -4,3 +4,5 @@ paveconel.toml
 artifacts/
 *.log
 dist/
+.unslop-anything/
+__pycache__/

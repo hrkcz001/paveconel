@@ -4,6 +4,14 @@ version = "0.1.4"
 edition = "2021"
 description = "Pavilion EC Control Panel - embedded-controller fan control for HP Pavilion Gaming 15-ec1xxx"
 
+[[bin]]
+name = "paveconel"
+path = "src/main.rs"
+
+[[bin]]
+name = "paveconel-view"
+path = "src/view_main.rs"
+
 [dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -15,8 +23,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
 toml = "0.8"
