@@ -1,0 +1,10 @@
+[package]
+name = "paveconel-ec-transport"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Hardware-free, transaction-level EC transport prototype"
+
+[dependencies]
+
+[workspace]
