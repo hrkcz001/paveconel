@@ -263,6 +263,50 @@ crate. See [the wire contract](ec-wire.md) for exact layouts, IOCTL bits, shared
 handle/fault behavior, cancellation boundary, native C checks, and limitations.
 This remains hardware-free: it is not a KMDF binding or an authorization layer.
 
+## Verified portable kernel-build tooling
+
+A scratch-only native compile/link smoke passed with the official
+`Microsoft.Windows.WDK.x64` NuGet package `10.0.26100.6584`, installed SDK
+`10.0.26100.0`, MSVC `14.51.36231` and KMDF `1.35`. The SDK and WDK build numbers
+match; the newer WDK `28000` package could not be paired with the installed SDK
+`26100`. No global WDK/SDK or Visual Studio component installation was performed.
+
+Package provenance:
+
+    https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/10.0.26100.6584/microsoft.windows.wdk.x64.10.0.26100.6584.nupkg
+
+The archive contains 110,872,506 bytes, SHA-256
+`c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e`.
+Its CRC was checked, and an independent readback compared all 1,714 extracted
+WDK header/library files with their archive members. Required installed SDK
+headers/libraries were hash-checked separately. The nuspec dependency is
+`Microsoft.Windows.SDK.cpp.x64` version range `[10.0.26100, 10.0.26101)`;
+using installed SDK files for this smoke is not a NuGet dependency restore.
+The package's `.signature.p7s` entry is present, but its cryptographic signature
+was not verified. Official download provenance and byte integrity are not a
+substitute for that missing trust check.
+
+The fixture includes `ntddk.h` / `wdf.h`, checks the x64 target and kernel driver
+types, and defines `DriverEntry` returning `STATUS_NOT_SUPPORTED`. Compilation
+used `cl /kernel /W4 /WX`, with warning C4324 suppressed only around the vendor
+`wdf.h` include after the initial alignment-padding warning was retained in the
+local evidence. Linking used `/driver /subsystem:native /machine:x64`,
+`/entry:FxDriverEntry`, `/nodefaultlib`, `WdfDriverEntry.lib`, `WdfLdr.lib`,
+`ntoskrnl.lib` and `BufferOverflowK.lib`. Compile, link, `dumpbin /headers` and
+`dumpbin /imports` each returned zero in both the initial successful run and an
+independent second output directory. The unsigned result is PE32+ x64 Native,
+importing `WDFLDR.SYS` and `ntoskrnl.exe`, not user-mode Win32 libraries.
+Exact executed command arrays, hashes and logs remain in local tooling evidence;
+the fixture is not a repository driver target or a release artifact.
+
+This closes native compiler/linker availability only. It does not establish
+supported MSBuild/WDK project integration, driver packaging, authorization,
+cancellation, lifecycle correctness, hardware operation or ACPI ownership. No
+`.sys` was loaded, executed, registered, signed or installed. The next real build
+requires an implemented and independently tested kernel adapter/project; the
+portable Rust prototype currently uses `std`, a host mutex and dynamic trace
+storage, so it cannot simply be linked into this KMDF fixture unchanged.
+
 ## Proposed KMDF contract, not implemented
 
 The next driver stage should keep the following boundaries:
