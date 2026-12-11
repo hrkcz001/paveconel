@@ -168,6 +168,29 @@ missing tables remain explicit blockers. Do not infer the absence of methods fro
 a string scan, one SSDT, or an inventory count. Opaque SMM behavior remains outside
 this evidence.
 
+### Current Windows-reported F.35 boot-table snapshot
+
+A later read-only registry observation returned BIOSVersion `F.35` and
+BaseBoardProduct `87B3` from `HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS`.
+Exporting only `HKLM\\HARDWARE\\ACPI` to local scratch produced source SHA-256
+`fee094ea5c2ddde0b3ed3538a9e69feacb4d9d506325f610556dc825129a9bcc`.
+The inventory tool and independent byte readback validated 13 unique candidates:
+one DSDT and twelve SSDTs, with exact lengths, zero checksums and matching hashes.
+This is evidence for the current Windows-published boot tables on the reported
+F.35/87B3 system, not a transfer of the older F.20 archive's applicability.
+No AML method was executed, and no EC port, controller pipe or installed service
+was accessed to obtain this snapshot. The raw export and tables remain local.
+Method analysis and external-resolution warnings must still be reported separately
+before selecting an ACPI-managed backend.
+
+## Executable wire-boundary stage
+
+The portable device-wide dispatcher and candidate fixed-width C ABI are now
+implemented in `src/wire.rs` and `include/paveconel_ec_wire.h` within the standalone
+crate. See [the wire contract](ec-wire.md) for exact layouts, IOCTL bits, shared
+handle/fault behavior, cancellation boundary, native C checks, and limitations.
+This remains hardware-free: it is not a KMDF binding or an authorization layer.
+
 ## Proposed KMDF contract, not implemented
 
 The next driver stage should keep the following boundaries:

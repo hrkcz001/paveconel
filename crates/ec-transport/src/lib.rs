@@ -1,6 +1,8 @@
 //! Hardware-free prototype. No OS device access or production-controller integration.
 #![forbid(unsafe_code)]
 
+pub mod wire;
+
 pub const STATUS_PORT: u16 = 0x66;
 pub const DATA_PORT: u16 = 0x62;
 
