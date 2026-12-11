@@ -180,8 +180,80 @@ This is evidence for the current Windows-published boot tables on the reported
 F.35/87B3 system, not a transfer of the older F.20 archive's applicability.
 No AML method was executed, and no EC port, controller pipe or installed service
 was accessed to obtain this snapshot. The raw export and tables remain local.
-Method analysis and external-resolution warnings must still be reported separately
-before selecting an ACPI-managed backend.
+
+### Verified F.35 offline method analysis
+
+All 13 supplied tables were decompiled in separate ACPICA iASL `20260408`
+processes, each with the other twelve tables passed through `-e`. Every process
+returned zero and produced a DSL. An independent second run repeated all thirteen
+commands: every DSL body after its generated header matched, and warning counts
+were identical. Source export, original/extracted AML, DSL and log hashes were
+checked separately; this is not a claim based only on a successful process exit.
+
+The portable tool came from the official release asset:
+
+    https://github.com/open-acpica/acpica/releases/download/20260408/iasl-win-20260408.zip
+
+Its ZIP SHA-256 is
+`121f5e4f30b1df63d09052294e4a605d4dee2dfb9599fa24af4ac6015df02b70`,
+matching the published GitHub asset digest. The `iasl.exe` SHA-256 is
+`739c597bcee4563f18d13e73b2051bb661707713e6154cf5712a1b7eef4a5df9`.
+No global installation or AML execution was required.
+
+Output coverage is not full namespace resolution:
+
+| Registry label | External methods | Resolved | Unresolved / guessed |
+| --- | ---: | ---: | ---: |
+| SSD6 | 34 | 14 | 20 |
+| SSD9 | 19 | 1 | 18 |
+
+The other eleven tables emitted no control-method warning. The 38 guessed
+signatures remain unverified; no fabricated `-fe` definitions were supplied.
+Unknown-object externals, runtime-loaded tables and opaque SMM behavior are also
+outside any complete-resolution claim. Full per-table commands, input/output
+hashes, raw warning logs and the exact guessed declarations remain local with the
+firmware evidence. The local analysis manifest SHA-256 is
+`809076a572f6612723a62649fae8621a479ddc45a50a50926f67f362054092d5`.
+
+The DSDT identifies `\_SB.PCI0.SBRG.EC0`, `PNP0C09`, with ports `0x62/0x66`,
+`OperationRegion (ERAM, EmbeddedControl, Zero, 0xFF)` and
+`Field (ERAM, ByteAcc, Lock, Preserve)`. Explicit declarations include
+`RTMP=0x58`, `TRTM=0x59`, `SPLV=0x62`, `SPLD=0x63`, byte fields
+`RPM1=0xB2` / `RPM2=0xB3`, and `GTMP=0xB7`. These names do not supersede
+measured sensor/register semantics. In particular, `RTMP` is not the historically
+validated CPU register `0x5A`, and the two named RPM bytes are not declarations of
+two independent 16-bit tachometers. The main ERAM field and its six mailbox
+overlays do not explicitly name `0x2C..0x2F` or `0x5A`; this does not prove those
+hardware registers or indirect methods absent.
+
+Useful inspected paths and limits, not approved runtime probes:
+
+| Path | Arguments / serialization | Locking and visible behavior |
+| --- | --- | --- |
+| `\_TZ.THRM._TMP` | 0 / NotSerialized | Reads `EC0.RTMP`, mutates thermal state, may sleep `0xC8` and reread up to five times; not a validated CPU-temperature replacement. |
+| `\_SB.PCI0.SBRG.EC0.SMRD` | 4 / NotSerialized | Acquires `MUT1`; writes SMBus/mailbox command fields and polls status; reissues after `0x32` polls with no finite total bound in the inner wait. Not a generic ERAM read. |
+| `\_SB.PCI0.SBRG.EC0.SMWR` | 4 / NotSerialized | Same mailbox lock and unbounded inner wait, with hardware-facing payload writes and replay ambiguity. Not a raw fan-offset setter. |
+| `\_SB.PCI0.ACEL.ALRD` / `ALWR` | 1 / 2, both Serialized | Wrap `SMRD(0xC7,0x50,...)` / `SMWR(0xC6,0x50,...)`; slave-command access, not arbitrary EC offsets. |
+| `\_SB.WSMI` | 5 / NotSerialized | Acquires `MUTS` and optionally `_GL`; mutates shared buffers/register fields and triggers SystemIO SMI up to three times. This does not bound SMM execution. |
+| `\_SB.WMID.WMAA` | 3 / Serialized | Acquires `MUTZ`, calls `\HWMC(Arg1,Arg2)`; broad platform WMI command dispatcher, not an ordinary user-mode EC interface. |
+| `\_SB.WMID.GFCS` / `SFCS`, `GPES` / `SPES` | 0 / 1 per pair | BIOS read/write wrappers through `WSMI` subcommands `0x29` / `0x2A`; getter names do not remove SMI/shared-buffer side effects or establish fan semantics. |
+
+The inspected WMI `GM01..GM05` bodies return zero/stub packages rather than
+implementing the required fan writes. This supports a limitation of these
+particular branches, not a claim that every firmware fan function is absent.
+`EC0.RSPS` and `PWLC` reach power/SMI/notification paths; neither is a verified
+response-recovery or reset primitive. `Serialized` and AML field `Lock` are not
+ownership for an unrelated raw-port driver. Existing-method evaluation would
+still require the documented caller and ACPI-device-stack integration; paths and
+argument counts alone do not establish an invocable application API.
+
+Backend verdict: this snapshot has not established an existing-method interface
+for the controller's required fan-duty/readback/register contract. An ACPI bridge
+alone cannot supply operations not established in that contract. Keep this route
+unvalidated rather than implement guessed mailbox/SMI calls or infer universal
+method absence. A raw transaction driver would still have the separately stated
+Windows ACPI ownership limitation. No runtime probe, firmware override or service
+handoff follows from these offline findings.
 
 ## Executable wire-boundary stage
 
