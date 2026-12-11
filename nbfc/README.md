@@ -1,36 +1,32 @@
-# NoteBook FanControl — fallback configs
+# NoteBook FanControl profiles
 
-paveconel is the primary fan controller. These NoteBook FanControl profiles exist only so
-NBFC has something **valid and safe** to load, and they are kept here because reinstalling
-or updating NBFC overwrites its `Configs` directory.
+Optional legacy profiles for the HP Pavilion Gaming 15-ec1xxx, Quanta G35D, BIOS F.35. Paveconel ships its own driver and does not need NBFC. Do not run both controllers together.
 
-Copy them to `C:\Program Files (x86)\NoteBook FanControl\Configs\` if needed.
+## Installation
 
-## What makes a profile here safe
+With Paveconel and other EC controllers stopped, copy the required XML profile to `C:\Program Files (x86)\NoteBook FanControl\Configs\`. NBFC updates can replace that directory.
 
-A profile that can leave the fans dead is worse than none. Every profile here carries, for
-each fan:
+## Usage
 
-- `MinSpeedValue=0` / `MaxSpeedValue=100` — the write register accepts 0-100 (the applied
-  duty saturates around 73-74 regardless);
-- `IndependentReadMinMaxValues=true` with a read range of 0-100;
-- `ResetRequired=true` / `FanSpeedResetValue=255` — stopping the service hands the fans
-  back to the EC instead of leaving them latched;
-- a `RegisterWriteConfiguration` that enables EC manual control on init (`0x62 = 6`) and
-  restores automatic (`0x00`) on stop;
-- no display-only pseudo-fans (`WriteRegister=0` is gone — it made NBFC write to EC
-  register 0).
+The profiles use duty values 0-100, independent readback bounds and reset value 255. Initialization enables manual control with `0x62 = 6`; stopping NBFC requests automatic control with `0x62 = 0`. No display-only pseudo-fan writes to register zero are included.
 
-## Register model (verified on the 15-ec1xxx, Quanta G35D, BIOS F.35)
+## Notes
+
+These settings do not certify safe behavior on another board or BIOS. They also do not solve Windows ACPI/firmware interference. Stopping a process forcibly cannot guarantee its reset sequence runs.
 
 | Register | Meaning |
-|---|---|
-| `0x2C` / `0x2D` | fan duty write, CPU-side / GPU-side, 0-100; 255 = EC automatic |
-| `0x2E` / `0x2F` | fan duty read-back (saturates ~73-74) |
-| `0xB0:B1` / `0xB2:B3` | fan tacho, 16-bit little-endian |
-| `0x62` | manual fan control: 6 = on, 0 = automatic |
-| `0x5A` | true CPU temperature |
-| `0xB7` | GPU temperature (reads 0 while the dGPU sleeps) |
+| --- | --- |
+| `0x2C` / `0x2D` | CPU-side / GPU-side duty request, 0-100; 255 selects EC automatic |
+| `0x2E` / `0x2F` | Duty readback, observed saturation around 73-74 |
+| `0xB0:B1` / `0xB2:B3` | Fan tacho, 16-bit little-endian |
+| `0x62` | Manual fan control, 6 on and 0 automatic |
+| `0x5A` | CPU temperature |
+| `0xB7` | GPU temperature, zero while dGPU sleeps |
 
-No register on this board raises the fans above ~3650 RPM; `0xEC`, `0xF4` and `0x34/0x35`
-are all inert.
+About 3650 RPM was the observed maximum on the tested board, not a universal limit. See the [controller safety reference](../docs/controller.md#safety).
+
+## License
+
+[Apache License 2.0](../LICENSE).
+
+Documentation edited with help from [Hermes Agent](https://github.com/NousResearch/hermes-agent).
